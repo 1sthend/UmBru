@@ -1,0 +1,27 @@
+# build outputs
+bin/
+obj/
+build/
+Temp/
+*.obj
+*.bin
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.map
+
+# generated dropper payload
+dropper/payload.h
+
+# python
+__pycache__/
+*.py[cod]
+
+# editor / OS noise
+.vs/
+*.user
+Thumbs.db
+.DS_Store
