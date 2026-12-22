@@ -133,6 +133,11 @@ curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
 `docs\bench\BENCHMARKS.md` を参照: 生の数値は `results.csv`、グラフは
 `runtime.svg` / `size.svg` (`bench\bench.py`、`bench\charts.py` で生成)。
 
+## グラフ
+
+![runtime](docs/bench/runtime.svg)
+![size](docs/bench/size.svg)
+
 ## セキュリティと法的注意
 
 - 教育および許可された研究・テスト専用です。所有しているか変更権限のあるバイナリにのみ使用してください。保証はなく、使用は自己責任です。

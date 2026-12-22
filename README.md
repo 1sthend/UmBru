@@ -135,6 +135,11 @@ curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
 `docs\bench\BENCHMARKS.md` 참고: 원시 수치는 `results.csv`, 차트는
 `runtime.svg` / `size.svg` (`bench\bench.py`, `bench\charts.py`로 생성).
 
+## 차트
+
+![runtime](docs/bench/runtime.svg)
+![size](docs/bench/size.svg)
+
 ## 보안 및 법적 고지
 
 - 교육 및 허가된 연구·테스트용입니다. 소유했거나 수정 권한이 있는 바이너리에만 사용하세요. 보증은 없으며 사용 책임은 사용자에게 있습니다.

@@ -131,6 +131,11 @@ curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
 参见 `docs\bench\BENCHMARKS.md`：原始数据在 `results.csv`，图表为
 `runtime.svg` / `size.svg`（由 `bench\bench.py`、`bench\charts.py` 生成）。
 
+## 图表
+
+![runtime](docs/bench/runtime.svg)
+![size](docs/bench/size.svg)
+
 ## 安全与法律声明
 
 - 仅用于教育及经授权的研究与测试。只可用于你拥有或获准修改的二进制文件。不提供任何担保，使用后果由你自行承担。
