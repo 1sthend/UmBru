@@ -180,14 +180,26 @@ __declspec(noinline) static u64 self_image_base(void)
  
  
 
- 
+  
+#define NXIC_TAG 0x4E584943u
+
+static __forceinline u32 nxic_mix32(u32 seed, u32 rva)
+{
+	u32 x = seed ^ (rva * 0x9E3779B1u);
+	x ^= x >> 16;
+	x *= 0x85EBCA6Bu;
+	x ^= x >> 13;
+	x *= 0xC2B2AE35u;
+	x ^= x >> 16;
+	return x;
+}
+
 static int table_valid(const u8 *table, u32 table_size)
 {
 	if (!table || table_size < NXIC_HEADER_SIZE)
 		return 0;
 	const NXIC_HEADER *h = (const NXIC_HEADER *)table;
-	if (h->magic[0] != NXIC_M0 || h->magic[1] != NXIC_M1 ||
-	    h->magic[2] != NXIC_M2 || h->magic[3] != NXIC_M3)
+	if (load32le((const u8 *)h->magic) != nxic_mix32(h->seed, NXIC_TAG))
 		return 0;
 	if (h->version != NXIC_VERSION || h->reserved != 0)
 		return 0;

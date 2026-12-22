@@ -9,7 +9,7 @@ import tempfile
 MASK32 = 0xFFFFFFFF
 FNV_OFFSET = 0x811C9DC5
 FNV_PRIME = 0x01000193
-NXRS_MAGIC = b"NXRS"
+NXRS_TAG = 0x4E585253
 NXRS_VERSION = 1
 TABLE_SECTION = b".nxres"
 TABLE_SECTION_CHARS = 0x40000040  
@@ -213,12 +213,24 @@ def parse_resource_tree(pe):
 
 
 
+def nxrs_magic(seed):
+    
+    x = (seed ^ ((NXRS_TAG * 0x9E3779B1) & MASK32)) & MASK32
+    x ^= x >> 16
+    x = (x * 0x85EBCA6B) & MASK32
+    x ^= x >> 13
+    x = (x * 0xC2B2AE35) & MASK32
+    x ^= x >> 16
+    return struct.pack("<I", x)
+
+
 def build_side_table(entries, seed):
     records = bytearray()
     for e in entries:
         records += struct.pack("<IIIIII", e["type"], e["name"], e["lang"],
                                e["data_rva"], e["size"], e["nonce"])
-    header = struct.pack("<4sHHII", NXRS_MAGIC, NXRS_VERSION, 0, len(entries), seed)
+    header = struct.pack("<4sHHII", nxrs_magic(seed), NXRS_VERSION, 0,
+                         len(entries), seed)
     return bytes(header) + bytes(records)
 
 
@@ -307,7 +319,7 @@ def update_checksum(pe):
     struct.pack_into("<I", data, off, (total + len(data)) & MASK32)
 
 
-def protect_bytes(src, seed):
+def protect_bytes(src, seed, table_name=TABLE_SECTION):
     
     data = bytearray(src)
     pe = PE(data)
@@ -350,7 +362,7 @@ def protect_bytes(src, seed):
     if entries:
         table = build_side_table(entries, seed)
         table_size = len(table)
-        table_rva = append_section(pe, TABLE_SECTION, table, TABLE_SECTION_CHARS)
+        table_rva = append_section(pe, table_name, table, TABLE_SECTION_CHARS)
         update_checksum(pe)
 
     info = dict(leaves=len(leaves), protected=protected,
@@ -360,10 +372,10 @@ def protect_bytes(src, seed):
     return bytes(data), info
 
 
-def protect_file(src, dst, seed):
+def protect_file(src, dst, seed, table_name=TABLE_SECTION):
     with open(src, "rb") as f:
         src_data = f.read()
-    out, info = protect_bytes(src_data, seed)
+    out, info = protect_bytes(src_data, seed, table_name)
     with open(dst, "wb") as f:
         f.write(out)
     return info
@@ -408,7 +420,7 @@ def self_test(path, seed):
     check("side-table section .nxres exists", True)
     st = parse_side_table(out_data, sec["rawptr"])
     check("side-table magic NXRS, version 1, flags 0, seed 0x%08X" % seed,
-          st["magic"] == NXRS_MAGIC and st["ver"] == NXRS_VERSION
+          st["magic"] == nxrs_magic(seed) and st["ver"] == NXRS_VERSION
           and st["flags"] == 0 and st["seed"] == seed)
     expect = [l for l in leaves0 if (l.type & 0x7FFFFFFF) != RT_MANIFEST
               and not has_vs_version_signature(pe0, l)

@@ -58,6 +58,12 @@ ABS_HEADER = 12
 SLOT_OFFSETS = (0x3F4, 0x3F8, 0x3FC, 0x400, 0x404, 0x408, 0x40C, 0x410,
                 0x414, 0x418, 0x41C, 0x420, 0x440)
 
+# Symbols whose offsets (relative to stub_entry) are written to the meta file
+# so the packer can register them (e.g. the checkpoint thread start in GFIDS).
+META_SYMBOLS = {"checkpoint_thread": ("checkpoint_thread",
+                                      "_checkpoint_thread@4"),
+                "stub_tls_entry": ("stub_tls_entry", "_stub_tls_entry@12")}
+
 
 class ObjError(Exception):
     pass
@@ -168,6 +174,7 @@ def build(objects):
         out += b"\0" * s["size"] if p["kind"] == "bss" else s["raw"]
 
     entry_off = place[(entry_piece["obj"], entry_piece["sec"])] + entry_value
+    entry_off0 = entry_off
     for slot in SLOT_OFFSETS:
         if entry_off + slot < len(out):
             raise ObjError("stub_entry body reaches the entry/table slots "
@@ -226,13 +233,28 @@ def build(objects):
         
         
         
+        
+        
         shift = ABS_HEADER + 8 * len(abs_fixups)
+        shift = (shift + 15) & ~15
         table = bytearray(struct.pack("<III", ABS_MAGIC, len(abs_fixups), 0))
         for site, target in abs_fixups:
             table += struct.pack("<II", site + shift, target + shift)
+        table += b"\0" * (shift - len(table))
         out = table + out
         entry_off += shift
-    return bytes(out), entry_off
+    sym_offsets = {}
+    for oi, (secs, syms, mach) in enumerate(tables):
+        for sym in syms.values():
+            if sym["section"] <= 0:
+                continue
+            key = (oi, sym["section"] - 1)
+            if key not in place:
+                continue
+            for name, aliases in META_SYMBOLS.items():
+                if sym["name"] in aliases:
+                    sym_offsets[name] = place[key] + sym["value"] - entry_off0
+    return bytes(out), entry_off, sym_offsets
 
 
 def main():
@@ -248,7 +270,7 @@ def main():
             return 1
         binp, meta, objects = argv[0], argv[1], argv[2:]
     try:
-        blob, entry_off = build(objects)
+        blob, entry_off, sym_offsets = build(objects)
     except (ObjError, OSError, IndexError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
@@ -256,6 +278,9 @@ def main():
         f.write(blob)
     with open(meta, "w") as f:
         f.write("0x%X\n" % entry_off)
+        for name, delta in sorted(sym_offsets.items()):
+            f.write("%s=%s0x%X\n" % (name, "-" if delta < 0 else "",
+                                    abs(delta)))
     print("%s -> %s: %d bytes, stub_entry at 0x%X" %
           (", ".join(objects), binp, len(blob), entry_off))
     return 0

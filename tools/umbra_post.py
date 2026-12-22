@@ -1,6 +1,7 @@
 
 import argparse
 import os
+import random
 import struct
 import sys
 
@@ -11,9 +12,11 @@ import import_protect
 import inflate_sections as pe_tools
 import integrity_tool
 import lzma_sections
+import slot_codec
 
 STUB_SECTION = b".stub0"
 SLOT_NXIC = 0x404
+SLOT_CONFIG = 0x40C
 SLOT_GUARD = 0x41C
 SLOT_GUARD_SIZE = 0x420
 ENTRY_BODY = 0x3F4
@@ -23,10 +26,6 @@ MARKER = b".nx"
 RESERVED = (b".nxit", b".nxres", b".nxiat")
 
 
-def patch_u32(data, offset, value):
-    struct.pack_into("<I", data, offset, value & 0xFFFFFFFF)
-
-
 def find_section(pe, name):
     for section in pe["sections"]:
         if section["name"].rstrip(b"\0") == name:
@@ -34,11 +33,15 @@ def find_section(pe, name):
     return None
 
 
-def stub_offset(pe, stub_entry, slot):
+def stub_entry_offset(pe, stub_entry):
     stub = find_section(pe, STUB_SECTION)
     if stub is None:
         raise SystemExit("no %s section" % STUB_SECTION.decode())
-    return stub["rp"] + stub_entry + slot
+    return stub["rp"] + stub_entry
+
+
+def set_slot(data, stub_entry, slot, value):
+    slot_codec.set_slot(data, stub_entry, slot, value)
 
 
 def decoys(pe):
@@ -99,9 +102,34 @@ def apply_guard(data, stub_entry):
                    if section["vs"] >= 0x1000), None)
     if target is None:
         raise SystemExit("--guard: no decoy section large enough")
-    patch_u32(data, stub_offset(pe, stub_entry, SLOT_GUARD), target["va"])
-    patch_u32(data, stub_offset(pe, stub_entry, SLOT_GUARD_SIZE), target["vs"])
+    entry = stub_entry_offset(pe, stub_entry)
+    set_slot(data, entry, SLOT_GUARD, target["va"])
+    set_slot(data, entry, SLOT_GUARD_SIZE, target["vs"])
     return target
+
+
+def entry_body_bytes(data, pe, stub, stub_entry):
+    """Bytes of [stub_entry, stub_entry+ENTRY_BODY) as seen at runtime.
+
+    patch_abs_relocs() in the stub rewrites x86 absolute fixups before the
+    integrity check runs, so the expected hash must be taken over the patched
+    image, not the on-disk bytes.
+    """
+    raw = stub["rp"] + stub_entry
+    body = bytearray(data[raw:raw + ENTRY_BODY])
+    if struct.unpack_from("<I", data, stub["rp"])[0] != 0x3152584E:
+        return bytes(body)
+    count = struct.unpack_from("<I", data, stub["rp"] + 4)[0]
+    if count > (stub["vs"] - 12) // 8:
+        return bytes(body)
+    base = (pe["image_base"] + stub["va"]) & 0xFFFFFFFF
+    for i in range(count):
+        site = struct.unpack_from("<I", data, stub["rp"] + 12 + 8 * i)[0]
+        target = struct.unpack_from("<I", data, stub["rp"] + 16 + 8 * i)[0]
+        if stub_entry <= site < stub_entry + ENTRY_BODY:
+            struct.pack_into("<I", body, site - stub_entry,
+                             (base + target) & 0xFFFFFFFF)
+    return bytes(body)
 
 
 def apply_integrity(data, stub_entry, seed):
@@ -112,14 +140,26 @@ def apply_integrity(data, stub_entry, seed):
     if stub_entry + ENTRY_BODY > stub["vs"]:
         raise SystemExit("stub entry body is outside %s" %
                          STUB_SECTION.decode())
-    region_rva = stub["va"] + stub_entry
+    base_rva = stub["va"] + stub_entry
     raw = stub["rp"] + stub_entry
-    digest = integrity_tool.hash_region(bytes(data[raw:raw + ENTRY_BODY]), seed)
-    table = integrity_tool.build_table(
-        seed, [(region_rva, ENTRY_BODY, digest)])
-    table_rva = add_section(data, b".nxic", table, SCN_RW)
+    regions = [
+        (base_rva, ENTRY_BODY,
+         integrity_tool.hash_region(entry_body_bytes(data, pe, stub, stub_entry),
+                                    seed)),
+        (base_rva + SLOT_CONFIG, 4,
+         integrity_tool.hash_region(bytes(data[raw + SLOT_CONFIG:
+                                               raw + SLOT_CONFIG + 4]), seed)),
+        (base_rva + SLOT_GUARD, 8,
+         integrity_tool.hash_region(bytes(data[raw + SLOT_GUARD:
+                                               raw + SLOT_GUARD + 8]), seed)),
+    ]
+    table = integrity_tool.build_table(seed, regions)
+    rng = random.Random(seed ^ 0x4E584943)
+    name = (".k" + "".join(rng.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                          for _ in range(5)))[:8].encode()
+    table_rva = add_section(data, name, table, SCN_RW)
     pe = pe_tools.parse(data)
-    patch_u32(data, stub_offset(pe, stub_entry, SLOT_NXIC), table_rva)
+    set_slot(data, stub_entry_offset(pe, stub_entry), SLOT_NXIC, table_rva)
     return table_rva
 
 

@@ -13,7 +13,7 @@ P3 = 0xC2B2AE3D
 P4 = 0x27D4EB2F
 P5 = 0x165667B1
 
-NXIC_MAGIC = b"NXIC"
+NXIC_TAG = 0x4E584943
 NXIC_VERSION = 1
 NXIC_HEADER_SIZE = 16
 NXIC_RECORD_SIZE = 12
@@ -91,11 +91,22 @@ def crc32(data, seed=0):
 
 
 
+def nxic_magic(seed):
+    
+    x = (seed ^ ((NXIC_TAG * 0x9E3779B1) & M32)) & M32
+    x ^= x >> 16
+    x = (x * 0x85EBCA6B) & M32
+    x ^= x >> 13
+    x = (x * 0xC2B2AE35) & M32
+    x ^= x >> 16
+    return struct.pack("<I", x)
+
+
 def build_table(seed, regions):
     
     regions = list(regions)
     out = bytearray()
-    out += NXIC_MAGIC
+    out += nxic_magic(seed)
     out += struct.pack("<HHII", NXIC_VERSION, 0, len(regions), seed & M32)
     for rva, size, expected in regions:
         out += struct.pack("<III", rva & M32, size & M32, expected & M32)
@@ -105,9 +116,11 @@ def build_table(seed, regions):
 def parse_table(blob):
     
     blob = bytes(blob)
-    if len(blob) < NXIC_HEADER_SIZE or blob[:4] != NXIC_MAGIC:
-        raise ValueError("bad NXIC magic/size")
+    if len(blob) < NXIC_HEADER_SIZE:
+        raise ValueError("bad NXIC size")
     version, reserved, count, seed = struct.unpack_from("<HHII", blob, 4)
+    if blob[:4] != nxic_magic(seed):
+        raise ValueError("bad NXIC magic")
     if version != NXIC_VERSION or reserved != 0:
         raise ValueError("unsupported NXIC version/reserved")
     if len(blob) < NXIC_HEADER_SIZE + count * NXIC_RECORD_SIZE:

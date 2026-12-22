@@ -8,12 +8,12 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import import_protect
 import resource_protect
+import slot_codec
 
 SECTION_ALIGN = 0x1000
 SCN_RX = 0x60000020
 SCN_RW = 0xC0000040
 STUB_SECTION_SIZE = 0x600
-IAT_SECTION = b".nxiat"  
 
 STUB_MAGIC_SLOT = 0x3F4   
 STUB_ENTRY_SLOT = 0x3F8   
@@ -112,14 +112,15 @@ def rva_to_off(pe, rva, size=1):
     return None
 
 
-def nxit_iat_slots(d, pe):
+def nxit_iat_slots(d, pe, table_rva):
     
-    sec = next((s for s in pe["sections"] if s["name"].rstrip(b"\0") == b".nxit"), None)
-    if sec is None or not sec["rp"]:
+    if not table_rva:
         return set()
-    off = sec["rp"]
+    off = rva_to_off(pe, table_rva, 16)
+    if off is None:
+        return set()
     magic, ver, flags, count, seed = struct.unpack_from("<4sHHII", d, off)
-    if magic != b"NXIT" or ver != 1 or count > 4096:
+    if magic != import_protect.nxit_magic(seed) or ver != 1 or count > 4096:
         return set()
     return {struct.unpack_from("<I", d, off + 16 + 16 * i + 8)[0] for i in range(count)}
 
@@ -148,7 +149,11 @@ def plan_iat_split(sections, slots):
         iat_no += 1
         
         
-        name = IAT_SECTION if iat_no == 1 else (b".iat%d" % iat_no)
+        # deliberately not a ".nx*" name: first_stage must not treat the
+        # split IAT pages as decoy payloads, and the name itself should not
+        # be a recognizable marker.
+        name = (b".i" + bytes([random.choice(b"abcdefghijklmnopqrstuvwxyz")]) +
+                b"at%d" % iat_no)[:8]
         if lo == s["va"] and hi >= sec_end:
             
             pieces.append(dict(name=name, va=s["va"], vs=s["vs"],
@@ -661,6 +666,12 @@ def main():
     want = int(argv[2]) if len(argv) > 2 else 32
     base_key = int(argv[3], 16) if len(argv) > 3 else random.getrandbits(32)
     random.seed(base_key)
+    # per-build names for the import/resource side tables; they must not look
+    # like the ".nx*" decoy sections or first_stage would try to decrypt them.
+    name_tag = "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                       for _ in range(5))
+    nxit_name = (".t" + name_tag)[:8].encode()
+    nxrs_name = (".r" + name_tag)[:8].encode()
     if (do_imports or do_resources) and not (stub_path or stub32_path):
         print("--import-protect/--resource-protect require --stub/--stub32 "
               "(nothing would resolve the IAT or decrypt the resources)")
@@ -685,7 +696,8 @@ def main():
         d, info = import_protect.protect_bytes(bytes(d), nxit_seed,
                                               allow_tls=use_tls or allow_tls_flag,
                                               keep_delay_helper=not scrub_delay,
-                                              keep_crt=keep_crt)
+                                              keep_crt=keep_crt,
+                                              table_name=nxit_name)
         d = bytearray(d)
         table_rva = info["table_rva"]
         print("imports: %d records, %d DLLs, seed 0x%08X, .nxit RVA 0x%X%s" % (
@@ -695,7 +707,8 @@ def main():
         
         
         import_protect.expand_headers(import_protect.PE(d), 40)
-        d, info = resource_protect.protect_bytes(bytes(d), nxit_seed)
+        d, info = resource_protect.protect_bytes(bytes(d), nxit_seed,
+                                                 table_name=nxrs_name)
         d = bytearray(d)
         res_rva = info["table_rva"]
         print("resources: %d leaves, %d encrypted, %d manifest skipped, "
@@ -726,7 +739,8 @@ def main():
         split = None
         split_extra = 0
         if do_imports:
-            split, split_extra = plan_iat_split(pe["sections"], nxit_iat_slots(d, pe))
+            split, split_extra = plan_iat_split(pe["sections"],
+                                                nxit_iat_slots(d, pe, table_rva))
 
         
         
@@ -787,7 +801,8 @@ def main():
                    len(sd)))
             return 1
         need = max(stub_entry + STUB_REGION_SLOT + 4,
-                   stub_entry + STUB_TLS_ORIG_SLOT + 4)
+                   stub_entry + STUB_TLS_ORIG_SLOT + 4,
+                   stub_entry + slot_codec.SLOT_BLOCK_END)
         if len(sd) < need:
             sd.extend(b"\0" * (need - len(sd)))
         if len(sd) < STUB_SECTION_SIZE:
@@ -807,13 +822,17 @@ def main():
                              tls_info["index_rva"])
             struct.pack_into("<I", sd, stub_entry + STUB_TLS_ORIG_SLOT,
                              tls_info["first_callback_rva"])
+        # everything from 0x3F8 on is stored obfuscated; the stub decodes it
+        # into a stack copy at entry and the packer tools patch it through
+        # slot_codec as well.
+        slot_codec.encode(sd, stub_entry)
         new_sections.append(dict(name=b".stub0", data=bytes(sd), stub=True,
                                  chars=SCN_RX))
 
     if cfg_plan is not None:
         def resolve_target(spec):
             s = spec.strip()
-            if s.startswith("stub+") or s.startswith("stub:"):
+            if s.startswith(("stub+", "stub:", "stub-")):
                 return cfg_state["stub_rva"] + int(s[5:], 0)
             kind = None
             if ":" in s:
@@ -870,7 +889,8 @@ def main():
         
         
         
-        new_sections.append(dict(name=name, data=blob, stub=False, chars=SCN_RW))
+        new_sections.append(dict(name=name, data=bytearray(blob), stub=False,
+                                 chars=SCN_RW, decoy_key=key))
 
     
     
@@ -887,6 +907,11 @@ def main():
         raw = align(raw, pe["fa"])
         if "build" in s:
             s["data"] = s["build"](va)
+        if "decoy_key" in s:
+            # store only the encrypted section key; the stub derives the
+            # mask from the section RVA/size and never sees the key in clear.
+            struct.pack_into("<I", s["data"], 0,
+                             s["decoy_key"] ^ import_protect.mix32(va, len(s["data"])))
         raw_size = align(len(s["data"]), pe["fa"])
         s.update(va=va, rs=raw_size, rp=raw)
         final.append(s)

@@ -87,14 +87,20 @@ def parse_args(argv):
 def resolve_stub(args, arch):
     path = args.stub or os.path.join(BUILD, "stub", arch, "stub.bin")
     entry = None
+    symbols = {}
+    meta = os.path.splitext(path)[0] + "_meta.txt"
+    if os.path.exists(meta):
+        with open(meta) as handle:
+            lines = [line.strip() for line in handle if line.strip()]
+        if lines:
+            entry = int(lines[0].split()[0], 16)
+            for line in lines[1:]:
+                name, sep, value = line.partition("=")
+                if sep:
+                    symbols[name.strip()] = int(value, 0)
     if args.stub_entry is not None:
         entry = parse_int(args.stub_entry)
-    else:
-        meta = os.path.splitext(path)[0] + "_meta.txt"
-        if os.path.exists(meta):
-            with open(meta) as handle:
-                entry = int(handle.read().strip(), 16)
-    return os.path.abspath(path), entry
+    return os.path.abspath(path), entry, symbols
 
 
 def tool(name):
@@ -105,7 +111,7 @@ def stage(name, argv, note=""):
     return {"name": name, "argv": argv, "note": note}
 
 
-def build_stages(args, arch, stub, stub_entry, seed):
+def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
     stages = []
     if args.analyze:
         if module_available("pefile") and module_available("capstone"):
@@ -152,6 +158,10 @@ def build_stages(args, arch, stub, stub_entry, seed):
         argv.append("--resource-protect")
     if args.stub_tls_entry is not None:
         argv += ["--stub-tls-entry", hex(parse_int(args.stub_tls_entry))]
+    if "checkpoint_thread" in stub_symbols:
+        delta = stub_symbols["checkpoint_thread"]
+        argv += ["--thread-start",
+                 "stub+0x%X" % delta if delta >= 0 else "stub-0x%X" % -delta]
     if args.allow_tls:
         argv.append("--allow-tls")
     if args.keep_crt:
@@ -249,8 +259,8 @@ def main(argv):
         log("error: unsupported machine 0x%04X" % machine)
         return 1
     seed = parse_int(args.seed) if args.seed else int.from_bytes(os.urandom(4), "little")
-    stub, stub_entry = resolve_stub(args, arch)
-    stages = build_stages(args, arch, stub, stub_entry, seed)
+    stub, stub_entry, stub_symbols = resolve_stub(args, arch)
+    stages = build_stages(args, arch, stub, stub_entry, stub_symbols, seed)
     data = summary(args, arch, stub, stub_entry, seed, stages)
 
     if args.dry_run:

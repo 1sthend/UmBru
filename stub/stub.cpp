@@ -66,6 +66,10 @@ bool lzma_decode_table(const u8 *src, u32 src_size, u8 *dst, u32 dst_size);
 
 #define FNV_OFFSET 0x811C9DC5u
 #define FNV_PRIME 0x01000193u
+#define FNV_SALT_TAG 0x51F70001u
+#define NXIT_TAG 0x4E584954u
+#define NXRS_TAG 0x4E585253u
+#define NXIC_TAG 0x4E584943u
 #define NXIT_VERSION 1
 #define NXRS_VERSION 1
 
@@ -153,6 +157,61 @@ static u32 mix32(u32 seed, u32 rva)
 	x *= 0xC2B2AE35u;
 	x ^= x >> 16;
 	return x;
+}
+
+  
+static u32 table_magic(u32 seed, u32 tag)
+{
+	return mix32(seed, tag);
+}
+
+  
+#define SLOT_BLOCK_START 0x3F8
+#define SLOT_BLOCK_END 0x440
+#define SLOT_WORDS ((SLOT_BLOCK_END - SLOT_BLOCK_START) / 4)
+#define SLOT_KEY_BYTES 128
+#define SLOT_KEY_SALT 0x5A5A5A5Au
+
+typedef struct {
+	u32 w[SLOT_WORDS];
+} SLOT_SET;
+
+static u32 slot_ks(u32 *state)
+{
+	u32 s = *state;
+	s ^= s << 13;
+	s ^= s >> 17;
+	s ^= s << 5;
+	*state = s;
+	return s;
+}
+
+  
+static u32 slot_key(const u8 *stub)
+{
+	u32 h = FNV_OFFSET ^ SLOT_KEY_SALT;
+	for (u32 i = SLOT_KEY_BYTES; i > 0; i--)
+		h = (h ^ stub[-(int)i]) * FNV_PRIME;
+	return h ? h : 0x9E3779B9u;
+}
+
+  
+static void slots_decode(const u8 *stub, SLOT_SET *out)
+{
+	u32 state = slot_key(stub);
+	const u32 *src = (const u32 *)(stub + SLOT_BLOCK_START);
+	for (u32 i = 0; i < SLOT_WORDS; i++)
+		out->w[i] = src[i] ^ slot_ks(&state);
+}
+
+static u32 slot_get(const SLOT_SET *s, u32 off)
+{
+	return s->w[(off - SLOT_BLOCK_START) >> 2];
+}
+
+static void slot_set(SLOT_SET *s, u32 off, u32 value)
+{
+	s->w[(off - SLOT_BLOCK_START) >> 2] = value;
 }
 
  
@@ -404,8 +463,8 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 	if (!vp || !load || table_rva >= size_of_image)
 		return false;
 	NXIT_HEADER *h = (NXIT_HEADER *)(image + table_rva);
-	if (h->magic[0] != 'N' || h->magic[1] != 'X' || h->magic[2] != 'I' ||
-	    h->magic[3] != 'T' || h->version != NXIT_VERSION)
+	if (*(u32 *)h->magic != table_magic(h->seed, NXIT_TAG) ||
+	    h->version != NXIT_VERSION)
 		return false;
 	u32 count = h->count;
 	if (count > 4096)
@@ -417,6 +476,7 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 	if (pool_off + 4096 > size_of_image)
 		return false;
 	u32 seed = h->seed;
+	u32 salt = mix32(seed, FNV_SALT_TAG);
 	NXIT_RECORD *rec = (NXIT_RECORD *)(h + 1);
 	u8 *pool = (u8 *)(rec + count);
 	for (u32 i = 0; i < count; i++) {
@@ -428,8 +488,10 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 		 
 		if (!iat || iat >= size_of_image || size_of_image - iat < sizeof(void *))
 			return false;
-		u32 dh = rec[i].dll_hash ^ key;
-		u32 fh = rec[i].func_hash ^ key;
+		u32 dh = (rec[i].dll_hash ^ key) ^ salt;
+		u32 fh_raw = rec[i].func_hash ^ key;
+		u32 fh = (fh_raw & 0x80000000u) |
+		         ((fh_raw ^ salt) & 0x7FFFFFFFu);
 		void *mod = find_loaded_module_hash(dh);
 		if (!mod)
 			mod = load_dll_from_pool(pool, seed, dh, load);
@@ -555,8 +617,8 @@ static void decrypt_resources(u8 *image, u32 nt, u32 table_rva, u32 size_of_imag
 	if (!table_rva || !vp || table_rva >= size_of_image)
 		return;
 	NXRS_HEADER *h = (NXRS_HEADER *)(image + table_rva);
-	if (h->magic[0] != 'N' || h->magic[1] != 'X' || h->magic[2] != 'R' ||
-	    h->magic[3] != 'S' || h->version != NXRS_VERSION)
+	if (*(u32 *)h->magic != table_magic(h->seed, NXRS_TAG) ||
+	    h->version != NXRS_VERSION)
 		return;
 	u32 count = h->count;
 	if (count > 4096)
@@ -605,7 +667,7 @@ typedef struct {
 	void *ntdll;
 	u8 *image;
 	u32 size_of_image;
-	u8 *slots;
+	SLOT_SET *slots;
 } EXT_CTX;
 
 #define EXT_CHK_ANTIDEBUG 0
@@ -682,7 +744,7 @@ static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
 
 	de_config dcfg;
 	de_default_config(&dcfg);
-	u32 cfg = *(u32 *)(e->slots + STUB_CONFIG_SLOT);
+	u32 cfg = slot_get(e->slots, STUB_CONFIG_SLOT);
 	dcfg.log_only = (cfg & 1) ? 0 : 1;  
 	de_engine eng;
 	de_init(&eng, &dcfg);
@@ -712,7 +774,7 @@ static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
 	          ((u32)(last.held & 0x3u) << 16) |
 	          ((u32)(last.applied & 0x3u) << 20) |
 	          ((u32)(last.hard & 0x1u) << 24);
-	*(u32 *)(e->slots + STUB_DECISION_SLOT) = rec;
+	slot_set(e->slots, STUB_DECISION_SLOT, rec);
 }
 
  
@@ -756,14 +818,77 @@ static void patch_abs_relocs(u8 *base, u32 size)
 	*(u32 *)base = 0x3252584Eu;  
 }
 
+  
+typedef void *(__stdcall *tCreateThread)(void *, size_t,
+    unsigned long(__stdcall *)(void *), void *, u32, u32 *);
+typedef void(__stdcall *tSleepFn)(u32);
+typedef void(__stdcall *tExitFn)(u32);
+typedef u32(__stdcall *tGetTid)(void);
+
+#define CP_INTERVAL 3000
+#define CP_DELAY 1200
+
+static NXIC_CTX g_cp_nxic;
+static void *g_cp_kernel32;
+static void *g_cp_ntdll;
+static tSleepFn g_cp_sleep;
+static tExitFn g_cp_exit;
+static u32 g_cp_interval;
+static u8 g_cp_log_only;
+
+  
+extern "C" __declspec(noinline) unsigned long __stdcall
+checkpoint_thread(void *param)
+{
+	(void)param;
+	if (g_cp_sleep)
+		g_cp_sleep(CP_DELAY);
+	de_config dcfg;
+	de_default_config(&dcfg);
+	dcfg.log_only = g_cp_log_only;
+	de_engine eng;
+	de_init(&eng, &dcfg);
+	for (;;) {
+		de_signal sig[2];
+		u32 n = 0;
+		int mismatches = integrity_check(&g_cp_nxic);
+		zero_bytes(&sig[n], sizeof(sig[n]));
+		sig[n].family = DE_FAM_INTEGRITY;
+		if (mismatches > 0) {
+			sig[n].weight = (u8)(mismatches > 5 ? 10 : mismatches * 2);
+			sig[n].flags = DE_SIG_HARD;
+		}
+		n++;
+		int score = run_antidebug_checks(g_cp_kernel32, g_cp_ntdll);
+		zero_bytes(&sig[n], sizeof(sig[n]));
+		sig[n].family = DE_FAM_ANTI_DEBUG;
+		sig[n].weight = (u8)(score > 255 ? 255 : score);
+		if (score >= AD_THRESHOLD)
+			sig[n].flags = DE_SIG_HARD;
+		n++;
+		de_sample_result r = de_step(&eng, sig, n);
+		if (!g_cp_log_only && r.applied >= DE_RESP_TERMINATE && g_cp_exit)
+			g_cp_exit(0xC0000002u);
+		if (g_cp_sleep)
+			g_cp_sleep(g_cp_interval ? g_cp_interval : CP_INTERVAL);
+		else
+			for (volatile u32 spin = 0; spin < 0x8000000u; spin++)
+				_mm_pause();
+	}
+}
+
 static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
                                                u16 section_count,
-                                               u32 size_of_image, u8 *slots,
+                                               u32 size_of_image,
+                                               u8 *stub_anchor,
+                                               SLOT_SET *slots,
                                                void *kernel32,
+                                               tLoadLibraryA load,
                                                tVirtualProtect vp)
 {
 	u32 stub_size = 0;
-	u8 *stub_base = find_self_section(image, nt, section_count, slots, &stub_size);
+	u8 *stub_base = find_self_section(image, nt, section_count, stub_anchor,
+	                                  &stub_size);
 	if (!stub_base || !vp)
 		return;  
 	u32 stub_old = 0;
@@ -786,11 +911,10 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 	char ntdll_name[10] = { 'n','t','d','l','l','.','d','l','l',0 };
 	ext.ntdll = as_find_module(hash_name(ntdll_name));
 
-	u32 nxic_rva = *(u32 *)(slots + STUB_NXIC_SLOT);
+	u32 nxic_rva = slot_get(slots, STUB_NXIC_SLOT);
 	if (nxic_rva && nxic_rva + NXIC_HEADER_SIZE <= size_of_image) {
 		NXIC_HEADER *nh = (NXIC_HEADER *)(image + nxic_rva);
-		if (nh->magic[0] == NXIC_M0 && nh->magic[1] == NXIC_M1 &&
-		    nh->magic[2] == NXIC_M2 && nh->magic[3] == NXIC_M3 &&
+		if (*(u32 *)nh->magic == table_magic(nh->seed, NXIC_TAG) &&
 		    nh->count <= 4096 &&
 		    nxic_rva + NXIC_HEADER_SIZE + nh->count * NXIC_RECORD_SIZE <=
 		        size_of_image)
@@ -810,7 +934,38 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 #ifdef REGION_TEST_FORCE_NOT_KOREA
 	region = REGION_REC_VALID;
 #endif
-	*(u32 *)(slots + STUB_REGION_SLOT) = region;
+	slot_set(slots, STUB_REGION_SLOT, region);
+
+	 
+	 
+	 
+	 
+	char ct_name[14] = { 'C','r','e','a','t','e','T','h','r','e','a','d',0 };
+	char sl_name[6] = { 'S','l','e','e','p',0 };
+	char ex_name[12] = { 'E','x','i','t','P','r','o','c','e','s','s',0 };
+	char gt_name[19] = { 'G','e','t','C','u','r','r','e','n','t','T','h','r',
+	                     'e','a','d','I','d',0 };
+	tCreateThread create_thread =
+	    (tCreateThread)find_export_hash(kernel32, hash_name(ct_name), load, 0);
+	tSleepFn sleep_fn =
+	    (tSleepFn)find_export_hash(kernel32, hash_name(sl_name), load, 0);
+	tExitFn exit_fn =
+	    (tExitFn)find_export_hash(kernel32, hash_name(ex_name), load, 0);
+	tGetTid get_tid =
+	    (tGetTid)find_export_hash(kernel32, hash_name(gt_name), load, 0);
+	g_cp_kernel32 = kernel32;
+	g_cp_ntdll = ext.ntdll;
+	g_cp_sleep = sleep_fn;
+	g_cp_exit = exit_fn;
+	g_cp_interval = CP_INTERVAL;
+	g_cp_log_only = (slot_get(slots, STUB_CONFIG_SLOT) & 1) ? 0 : 1;
+	g_cp_nxic = ext.nxic;
+#if IS64
+	 
+	 
+	if (create_thread && get_tid)
+		create_thread(0, 0, checkpoint_thread, 0, 0, 0);
+#endif
 
 	u32 tmp = 0;
 	vp(stub_base, stub_size, stub_old, &tmp);
@@ -1375,12 +1530,12 @@ static long __stdcall guard_veh(void *param)
  
  
 static __declspec(noinline) void arm_guard(u8 *image, u32 size_of_image,
-                                           u8 *slots, void *kernel32,
+                                           SLOT_SET *slots, void *kernel32,
                                            tLoadLibraryA load,
                                            tVirtualProtect vp)
 {
-	u32 rva = slots ? *(u32 *)(slots + STUB_GUARD_SLOT) : 0;
-	u32 size = slots ? *(u32 *)(slots + STUB_GUARD_SIZE_SLOT) : 0;
+	u32 rva = slots ? slot_get(slots, STUB_GUARD_SLOT) : 0;
+	u32 size = slots ? slot_get(slots, STUB_GUARD_SIZE_SLOT) : 0;
 	if (!rva || !size || !vp || !kernel32)
 		return;
 	if (rva >= size_of_image || size > size_of_image - rva)
@@ -1545,13 +1700,15 @@ static u8 *find_slots_in_section(u8 *image, u32 nt, u16 section_count,
 		if (vaddr + end > size_of_image)
 			end = size_of_image - vaddr;
 		u8 *base = image + vaddr;
-		for (u32 off = 0; off + 16 <= end; off++) {
+		for (u32 off = STUB_MAGIC_SLOT; off + 16 <= end; off++) {
 			u32 w = *(u32 *)(base + off);
 			if ((w ^ STUB_MAGIC_KEY) != (STUB_MAGIC ^ STUB_MAGIC_KEY))
 				continue;
-			u32 e = *(u32 *)(base + off + 4);
-			u32 t = *(u32 *)(base + off + 8);
-			u32 r = *(u32 *)(base + off + 12);
+			SLOT_SET dec;
+			slots_decode(base + off - STUB_MAGIC_SLOT, &dec);
+			u32 e = slot_get(&dec, STUB_ENTRY_OFFSET);
+			u32 t = slot_get(&dec, STUB_TABLE_SLOT);
+			u32 r = slot_get(&dec, STUB_RES_SLOT);
 			if (!e || e >= size_of_image)
 				continue;
 			if ((t && t >= size_of_image) || (r && r >= size_of_image))
@@ -1586,11 +1743,11 @@ static bool name_has_marker(const u8 *name)
 }
 
  
-static void decrypt_section(u8 *data, unsigned size)
+static void decrypt_section(u8 *data, unsigned size, u32 rva)
 {
 	if (size < 4)
 		return;
-	u32 key = *(u32 *)data;
+	u32 key = *(u32 *)data ^ mix32(rva, size);
 	u32 k = key;
 	for (unsigned i = 0; i + 4 < size; i++) {
 		k = rol32(k, 1);
@@ -1604,11 +1761,11 @@ static void decrypt_section(u8 *data, unsigned size)
  
 #define MAX_DECOY_PAYLOAD 0x1000
 
-static bool decrypt_section_lzma(u8 *data, u32 size)
+static bool decrypt_section_lzma(u8 *data, u32 size, u32 rva)
 {
 	if (size < 4 + 28)
 		return false;
-	u32 key = *(u32 *)data;
+	u32 key = *(u32 *)data ^ mix32(rva, size);
 	const u8 *src = data + 4;
 	u32 src_size = size - 4;
 	if (src[0] != 'N' || src[1] != 'X' || src[2] != 'L' || src[3] != 'Z')
@@ -1665,12 +1822,12 @@ static u32 g_first_stage_done;
 #endif
 
 static bool first_stage(u8 *image, u32 nt, u16 section_count,
-                        u32 size_of_image, u8 *slots, tVirtualProtect vp,
+                        u32 size_of_image, SLOT_SET *slots, tVirtualProtect vp,
                         tLoadLibraryA load)
 {
-	u32 table_rva = slots ? *(u32 *)(slots + STUB_TABLE_SLOT) : 0;
-	u32 res_rva = slots ? *(u32 *)(slots + STUB_RES_SLOT) : 0;
-	u32 guard_rva = slots ? *(u32 *)(slots + STUB_GUARD_SLOT) : 0;
+	u32 table_rva = slots ? slot_get(slots, STUB_TABLE_SLOT) : 0;
+	u32 res_rva = slots ? slot_get(slots, STUB_RES_SLOT) : 0;
+	u32 guard_rva = slots ? slot_get(slots, STUB_GUARD_SLOT) : 0;
 	u16 optional_size = *(u16 *)(image + nt + 20);
 	u8 *section = image + nt + 24 + optional_size;
 	for (u16 i = 0; i < section_count; i++, section += 40) {
@@ -1690,8 +1847,8 @@ static bool first_stage(u8 *image, u32 nt, u16 section_count,
 			if (vp(image + vaddr, vsize, 0x04, &old)) {  
 				 
 				 
-				if (!decrypt_section_lzma(image + vaddr, vsize))
-					decrypt_section(image + vaddr, vsize);
+				if (!decrypt_section_lzma(image + vaddr, vsize, vaddr))
+					decrypt_section(image + vaddr, vsize, vaddr);
 				u32 tmp = 0;
 				vp(image + vaddr, vsize, old, &tmp);
 			}
@@ -1712,7 +1869,7 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 #if IS64
 	u64 base = get_image_base();
 	u8 *image = (u8 *)base;
-	u8 *slots = (u8 *)stub_entry;
+	u8 *stub = (u8 *)stub_entry;
 #else
 	u8 *image = get_image_base();
 #endif
@@ -1720,11 +1877,15 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	u16 section_count = *(u16 *)(image + nt + 6);
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
 #if !IS64
-	u8 *slots = find_slots_in_section(image, nt, section_count, size_of_image,
+	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
 	                                 self_anchor());
+	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
 #endif
-	if (!slots)
+	if (!stub)
 		return;
+	SLOT_SET dec;
+	slots_decode(stub, &dec);
+	SLOT_SET *slots = &dec;
 
 	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
 	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
@@ -1733,7 +1894,7 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
 	tVirtualProtect vp = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
 
-	u32 idx_rva = *(u32 *)(slots + STUB_TLS_INDEX_SLOT);
+	u32 idx_rva = slot_get(slots, STUB_TLS_INDEX_SLOT);
 	u32 saved_index = idx_rva ? *(u32 *)(image + idx_rva) : 0;
 
 #if IS64
@@ -1742,7 +1903,7 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	 
 	 
 	u32 stub_size = 0;
-	u8 *stub_base = find_self_section(image, nt, section_count, slots,
+	u8 *stub_base = find_self_section(image, nt, section_count, stub,
 	                                 &stub_size);
 	u32 *first_done = stub_base ? (u32 *)(stub_base + 8) : 0;
 #endif
@@ -1764,7 +1925,7 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	if (idx_rva)
 		*(u32 *)(image + idx_rva) = saved_index;
 
-	u32 orig = *(u32 *)(slots + STUB_TLS_ORIG_SLOT);
+	u32 orig = slot_get(slots, STUB_TLS_ORIG_SLOT);
 	if (orig) {
 		void (__stdcall *cb)(void *, u32, void *) =
 		    (void (__stdcall *)(void *, u32, void *))(image + orig);
@@ -1788,26 +1949,26 @@ extern "C" __declspec(noreturn) void stub_entry()
 	 
 	 
 #if IS64
-	u32 entry_rva = *(u32 *)((u8 *)stub_entry + STUB_ENTRY_OFFSET);
-	if (entry_rva == 0)
-		entry_rva = *(u32 *)(image + nt + 24 + 16);
+	u8 *stub = (u8 *)stub_entry;
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
-	u8 *slots = (u8 *)stub_entry;
-	u8 *slot_base = slots;
 #else
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
 	 
 	 
 	 
-	u8 *slots = find_slots_in_section(image, nt, section_count, size_of_image,
+	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
 	                                 self_anchor());
-	 
-	u32 entry_rva = slots ? *(u32 *)(slots + 4) : 0;
+	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
+#endif
+	SLOT_SET dec;
+	SLOT_SET *slots = 0;
+	if (stub) {
+		slots_decode(stub, &dec);
+		slots = &dec;
+	}
+	u32 entry_rva = slots ? slot_get(slots, STUB_ENTRY_OFFSET) : 0;
 	if (entry_rva == 0)
 		entry_rva = *(u32 *)(image + nt + 24 + 16);
-	 
-	u8 *slot_base = slots ? slots - STUB_MAGIC_SLOT : 0;
-#endif
 
 	 
 	 
@@ -1824,12 +1985,12 @@ extern "C" __declspec(noreturn) void stub_entry()
 	u32 *first_done = &g_first_stage_done;
 #else
 	u32 stub_size = 0;
-	u8 *stub_base = slot_base ? find_self_section(image, nt, section_count,
-	                                             slot_base, &stub_size) : 0;
+	u8 *stub_base = stub ? find_self_section(image, nt, section_count,
+	                                        stub, &stub_size) : 0;
 	u32 *first_done = stub_base ? (u32 *)(stub_base + 8) : 0;
 #endif
 	if (!first_done || !*first_done) {
-		if (!first_stage(image, nt, section_count, size_of_image, slot_base,
+		if (!first_stage(image, nt, section_count, size_of_image, slots,
 		                 virtual_protect, load))
 			fail_closed(kernel32, load);
 	}
@@ -1839,14 +2000,14 @@ extern "C" __declspec(noreturn) void stub_entry()
 	 
 	 
 	 
-	if (slot_base) {
-		extended_layer(image, nt, section_count, size_of_image, slot_base,
-		               kernel32, virtual_protect);
+	if (slots) {
+		extended_layer(image, nt, section_count, size_of_image, stub, slots,
+		               kernel32, load, virtual_protect);
 		 
 		 
 		 
-		u32 cfg = *(u32 *)(slot_base + STUB_CONFIG_SLOT);
-		u32 region = *(u32 *)(slot_base + STUB_REGION_SLOT);
+		u32 cfg = slot_get(slots, STUB_CONFIG_SLOT);
+		u32 region = slot_get(slots, STUB_REGION_SLOT);
 #ifdef REGION_TEST_EXIT_WITH_RECORD
 		 
 		if (region & REGION_REC_VALID)
@@ -1859,7 +2020,7 @@ extern "C" __declspec(noreturn) void stub_entry()
 
 	 
 	 
-	arm_guard(image, size_of_image, slot_base, kernel32, load, virtual_protect);
+	arm_guard(image, size_of_image, slots, kernel32, load, virtual_protect);
 
 	void (*original_entry)() = (void (*)())(image + entry_rva);
 	original_entry();

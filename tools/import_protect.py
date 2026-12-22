@@ -9,8 +9,9 @@ import tempfile
 MASK32 = 0xFFFFFFFF
 FNV_OFFSET = 0x811C9DC5
 FNV_PRIME = 0x01000193
-NXIT_MAGIC = b"NXIT"
+NXIT_TAG = 0x4E584954
 NXIT_VERSION = 1
+FNV_SALT_TAG = 0x51F70001
 TABLE_SECTION = b".nxit"
 TABLE_SECTION_CHARS = 0x40000040  
 DEFAULT_TEST_SEED = 0x12345678
@@ -136,6 +137,22 @@ def mix32(seed, rva):
     x = (x * 0xC2B2AE35) & MASK32
     x ^= x >> 16
     return x
+
+
+def fnv_salt(seed):
+    
+    return mix32(seed, FNV_SALT_TAG)
+
+
+def nxit_magic(seed):
+    
+    return struct.pack("<I", mix32(seed, NXIT_TAG))
+
+
+def salted_func_hash(func, ordinal, salt):
+    
+    h = func_hash(func, ordinal)
+    return (h & 0x80000000) | ((h ^ salt) & 0x7FFFFFFF)
 
 
 class XorShift32:
@@ -427,17 +444,19 @@ def build_side_table(imports, seed):
             seen.add(low)
             dlls.append(low)
 
+    salt = fnv_salt(seed)
     records = bytearray()
     for imp in imports:
         key = mix32(seed, imp.iat_rva)
-        dh = hash_name(imp.dll)
-        fh = func_hash(imp.func, imp.ordinal)
+        dh = hash_name(imp.dll) ^ salt
+        fh = salted_func_hash(imp.func, imp.ordinal, salt)
         records += struct.pack("<IIII", dh ^ key, fh ^ key, imp.iat_rva, key)
 
     pool = b"".join(n.encode("latin-1") + b"\0" for n in dlls)
     pool = xor_keystream(pool, seed)
 
-    header = struct.pack("<4sHHII", NXIT_MAGIC, NXIT_VERSION, 0, len(imports), seed)
+    header = struct.pack("<4sHHII", nxit_magic(seed), NXIT_VERSION, 0,
+                         len(imports), seed)
     return bytes(header) + bytes(records) + pool, dlls
 
 
@@ -580,7 +599,7 @@ def update_checksum(pe):
 
 
 def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
-                  keep_crt=False):
+                  keep_crt=False, table_name=TABLE_SECTION):
     data = bytearray(src)
     pe = PE(data)
     tls = check_target(pe, allow_tls)
@@ -655,7 +674,7 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
 
     table_rva = 0
     if imports:
-        table_rva = append_section(pe, TABLE_SECTION, table, TABLE_SECTION_CHARS)
+        table_rva = append_section(pe, table_name, table, TABLE_SECTION_CHARS)
     update_checksum(pe)
 
     info = dict(imports=len(imports), dlls=len(dlls), slots=len(slots),
@@ -670,11 +689,11 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
 
 
 def protect_file(src, dst, seed, allow_tls=False, keep_delay_helper=True,
-                 keep_crt=False):
+                 keep_crt=False, table_name=TABLE_SECTION):
     with open(src, "rb") as f:
         src_data = f.read()
     out, info = protect_bytes(src_data, seed, allow_tls, keep_delay_helper,
-                              keep_crt)
+                              keep_crt, table_name)
     with open(dst, "wb") as f:
         f.write(out)
     return info
@@ -745,15 +764,18 @@ def self_test(path, seed, keep_crt=False):
         check("side-table section .nxit exists", bool(protected))
         st = parse_side_table(out_data, sec["rawptr"])
         check("side-table magic NXIT, version 1, flags 0, seed 0x%08X" % seed,
-              st["magic"] == NXIT_MAGIC and st["ver"] == NXIT_VERSION
+              st["magic"] == nxit_magic(seed) and st["ver"] == NXIT_VERSION
               and st["flags"] == 0 and st["seed"] == seed)
         check("side-table count %d == parsed imports %d" % (st["count"], len(protected)),
               st["count"] == len(protected))
 
+        salt = fnv_salt(seed)
         expected = {}
         for imp in protected:
             key = mix32(seed, imp.iat_rva)
-            expected[(hash_name(imp.dll), func_hash(imp.func, imp.ordinal), imp.iat_rva)] = key
+            expected[(hash_name(imp.dll) ^ salt,
+                      salted_func_hash(imp.func, imp.ordinal, salt),
+                      imp.iat_rva)] = key
         got = {(dh, fh, rva) for dh, fh, rva, _ in st["records"]}
         check("all %d original (dll, func, slot) records recoverable" % len(expected),
               all(k in got for k in expected))
