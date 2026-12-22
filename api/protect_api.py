@@ -24,23 +24,54 @@ Korean-region gate (korean_gate):
   adds --korean-gate to umbra.exe (the stub refuses to run outside Korea) and
   records the verdict of tools\\region_check.py --json in the job result.
 
+Security model:
+  * GET /files only lists allowlisted roots (the uploads directory and the
+    repository bench directory); real paths outside them are rejected.
+  * POST /protect only writes below allowlisted output roots; directories are
+    created only after that check.
+  * POST /protect requires Content-Type: application/json.
+  * POST /protect and /upload require the X-API-Token header (the token is
+    printed at startup, or set UMBRA_API_TOKEN). /files accepts it optionally.
+  * POSTs carrying a cross-site Origin header are rejected.
+  * At most 4 jobs run concurrently, 64 more may wait, after that 429.
+
 Run:  python api\\protect_api.py [port]
 Default port 8077. The tool driven is build\\umbra.exe.
 """
 
+import hmac
 import json
 import os
+import re
+import secrets
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UMBRA = os.path.join(REPO, "build", "umbra.exe")
 REGION_CHECK = os.path.join(REPO, "tools", "region_check.py")
-UPLOADS = os.path.join(tempfile.gettempdir(), "umbra_api_uploads")
+TEMP = tempfile.gettempdir()
+UPLOADS = os.path.join(TEMP, "umbra_api_uploads")
+OUTPUTS = os.path.join(TEMP, "umbra_api_outputs")
+
+# Only these trees may be listed by /files, and only these may be written by
+# /protect. Extra roots can be appended through the environment.
+FILE_ROOTS = [UPLOADS, os.path.join(REPO, "bench")]
+OUTPUT_ROOTS = [OUTPUTS]
+for _root in os.environ.get("UMBRA_API_FILE_ROOTS", "").split(os.pathsep):
+    if _root:
+        FILE_ROOTS.append(_root)
+for _root in os.environ.get("UMBRA_API_OUTPUT_ROOTS", "").split(os.pathsep):
+    if _root:
+        OUTPUT_ROOTS.append(_root)
+
+TOKEN = os.environ.get("UMBRA_API_TOKEN") or secrets.token_hex(16)
 
 PROFILES = {
     "light": ["--decoys", "2"],
@@ -57,6 +88,12 @@ MAX_UPLOAD = 256 * 1024 * 1024  # /upload body limit
 MAX_JSON = 16 * 1024 * 1024    # /protect JSON body limit
 TIMEOUT = 1800                # seconds per protection job
 
+MAX_CONCURRENT = 4            # protection jobs actually running
+MAX_QUEUE = 64                # jobs allowed to wait for a slot
+JOBS_TTL = 3600               # seconds a finished job stays queryable
+JOB_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT)
+ACTIVE_JOBS = 0               # queued + running, guarded by LOCK
+
 
 def decode(data):
     """Decode captured console output (UTF-8 or the Korean code page)."""
@@ -69,8 +106,114 @@ def decode(data):
 
 
 # ---------------------------------------------------------------------------
+# Path confinement
+# ---------------------------------------------------------------------------
+
+def _real(path):
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _within(path, roots):
+    """True when the real path is inside one of the real roots."""
+    target = _real(path)
+    for root in roots:
+        root_real = _real(root)
+        try:
+            common = os.path.commonpath([root_real, target])
+        except ValueError:  # different drives on Windows
+            continue
+        if os.path.normcase(common) == os.path.normcase(root_real):
+            return True
+    return False
+
+
+def checked_file_dir(path):
+    """Resolve a /files directory, rejecting anything outside FILE_ROOTS."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("invalid directory")
+    target = _real(path)
+    if not _within(target, FILE_ROOTS):
+        raise ValueError("directory is outside the allowed roots")
+    if not os.path.isdir(target):
+        raise ValueError("not a directory")
+    return target
+
+
+def checked_output_path(path):
+    """Resolve an output file, rejecting anything outside OUTPUT_ROOTS."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("output must be a non-empty path")
+    if "\x00" in path:
+        raise ValueError("invalid output path")
+    target = _real(path)
+    for root in OUTPUT_ROOTS:
+        root_real = _real(root)
+        try:
+            common = os.path.commonpath([root_real, target])
+        except ValueError:
+            continue
+        if (os.path.normcase(common) == os.path.normcase(root_real)
+                and os.path.normcase(target) != os.path.normcase(root_real)):
+            return target, root_real
+    raise ValueError("output is outside the allowed output roots")
+
+
+# ---------------------------------------------------------------------------
+# Upload names
+# ---------------------------------------------------------------------------
+
+RESERVED_NAMES = ({"CON", "PRN", "AUX", "NUL"}
+                  | {"COM%d" % i for i in range(1, 10)}
+                  | {"LPT%d" % i for i in range(1, 10)})
+
+
+def safe_upload_name(raw):
+    """Sanitize an upload name and reject Windows device names."""
+    name = (raw or "input.bin").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "._-"))
+                   else "_" for ch in name)
+    name = name.strip(" .")
+    if not name or name in (".", ".."):
+        name = "input.bin"
+    if name.split(".")[0].upper() in RESERVED_NAMES:
+        raise ValueError("reserved file name: %s" % name)
+    stem, ext = os.path.splitext(name)
+    if not stem:
+        stem = "input"
+    return stem[:120] + ext[:16]
+
+
+def write_upload(directory, name, data):
+    """Write data under a fresh name; never overwrite an existing file."""
+    os.makedirs(directory, exist_ok=True)
+    stem, ext = os.path.splitext(name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for counter in range(10000):
+        candidate = os.path.join(
+            directory, name if counter == 0 else "%s-%d%s" % (stem, counter, ext))
+        try:
+            fd = os.open(candidate, flags, 0o644)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        return candidate
+    raise OSError("could not allocate a unique upload name")
+
+
+# ---------------------------------------------------------------------------
 # Job helpers
 # ---------------------------------------------------------------------------
+
+def cleanup_jobs_locked(now=None):
+    """Drop finished jobs older than JOBS_TTL. Caller holds LOCK."""
+    now = time.time() if now is None else now
+    stale = [job_id for job_id, job in JOBS.items()
+             if job.get("state") in ("done", "error")
+             and now - job.get("finished", job.get("created", now)) > JOBS_TTL]
+    for job_id in stale:
+        del JOBS[job_id]
+
 
 def region_verdict():
     """Run region_check.py and return its JSON summary."""
@@ -96,39 +239,108 @@ def option_list(value):
     raise ValueError("options must be a list of strings or a string")
 
 
+# Every umbra.exe flag the API may forward, and whether it takes a value.
+UMBRA_FLAGS = {
+    "--import-protect": False, "--resource-protect": False,
+    "--resource-tree": False, "--private-iat": False, "--lzma": False,
+    "--decoys": True, "--seed": True, "--stub": True, "--stub-entry": True,
+    "--stub-tls-entry": True, "--cfg-policy": True, "--allow-tls": False,
+    "--integrity": False, "--korean-gate": False, "--fake-sections": True,
+    "--guard": False, "--keep-crt": False, "--scrub-delay": False,
+    "--analyze": False, "--verbose": False, "--dry-run": False,
+}
+
+
+def _check_flag_value(flag, value):
+    if flag in ("--decoys", "--fake-sections"):
+        if not value.isdigit() or int(value) > 1000000:
+            raise ValueError("invalid value for %s: %s" % (flag, value))
+    elif flag in ("--seed", "--stub-entry", "--stub-tls-entry"):
+        if not re.fullmatch(r"[0-9a-fA-F]{1,8}", value):
+            raise ValueError("invalid value for %s: %s" % (flag, value))
+    elif flag == "--cfg-policy":
+        if value not in ("remap", "preserve", "strict"):
+            raise ValueError("invalid value for %s: %s" % (flag, value))
+    elif flag == "--stub":
+        if not value or len(value) > 1024 or "\x00" in value:
+            raise ValueError("invalid value for %s" % flag)
+
+
+def validate_options(tokens):
+    """Reject flags outside the umbra allowlist (and malformed values)."""
+    if len(tokens) > 128:
+        raise ValueError("too many options")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token not in UMBRA_FLAGS:
+            raise ValueError("option not allowed: %s" % token)
+        if UMBRA_FLAGS[token]:
+            if index + 1 >= len(tokens) or tokens[index + 1].startswith("--"):
+                raise ValueError("missing value for %s" % token)
+            _check_flag_value(token, tokens[index + 1])
+            index += 2
+        else:
+            index += 1
+    return list(tokens)
+
+
 def build_command(payload):
     profile = payload["profile"]
     options = list(PROFILES[profile])
     if profile == "custom" and not payload.get("options"):
         raise ValueError("custom profile needs options")
-    options += option_list(payload.get("options"))
+    options += validate_options(option_list(payload.get("options")))
     cmd = [UMBRA, payload["input"], payload["output"]]
     seed = payload.get("seed")
-    if seed:
-        cmd += ["--seed", str(seed)]
+    if seed not in (None, ""):
+        seed_text = str(seed)
+        if not re.fullmatch(r"[0-9a-fA-F]{1,8}", seed_text):
+            raise ValueError("invalid seed: %s" % seed_text)
+        cmd += ["--seed", seed_text]
     cmd += options
     if payload.get("korean_gate"):
         cmd.append("--korean-gate")
-    cmd += option_list(payload.get("args"))
+    cmd += validate_options(option_list(payload.get("args")))
     return cmd, " ".join(options)
+
+
+def job_worker(job_id, payload):
+    """Wait for a job slot, run the job, then release the slot."""
+    global ACTIVE_JOBS
+    acquired = False
+    try:
+        JOB_SEMAPHORE.acquire()
+        acquired = True
+        run_job(job_id, payload)
+    finally:
+        if acquired:
+            JOB_SEMAPHORE.release()
+        with LOCK:
+            ACTIVE_JOBS = max(0, ACTIVE_JOBS - 1)
 
 
 def run_job(job_id, payload):
     profile = payload["profile"]
     korean_gate = bool(payload.get("korean_gate"))
-    result = {"state": "running", "returncode": None, "stdout": "", "stderr": "",
-              "command": [], "profile": profile, "korean_gate": korean_gate}
-    if korean_gate:
-        result["region"] = region_verdict()
     with LOCK:
-        JOBS[job_id] = result
+        result = JOBS[job_id]
+        result.update({"state": "running", "started": time.time()})
+    if korean_gate:
+        region = region_verdict()
+        with LOCK:
+            result["region"] = region
     try:
         cmd, options = build_command(payload)
-        result["options"] = options
-        result["command"] = cmd
-        out_path = payload["output"]
-        out_dir = os.path.dirname(os.path.abspath(out_path))
+        out_path, _root = checked_output_path(payload["output"])
+        out_dir = os.path.dirname(out_path)
         os.makedirs(out_dir, exist_ok=True)
+        # Re-check after creation so a swapped symlink cannot escape.
+        if not _within(out_dir, OUTPUT_ROOTS):
+            raise ValueError("output directory left the allowed root")
+        with LOCK:
+            result["options"] = options
+            result["command"] = cmd
         try:
             out_before = os.stat(out_path).st_mtime_ns
         except OSError:
@@ -153,34 +365,95 @@ def run_job(job_id, payload):
         upd = {"state": "error", "returncode": None, "stdout": "", "stderr": str(exc)}
     with LOCK:
         result.update(upd)
+        result["finished"] = time.time()
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "UmbraAPI/1.0"
+    timeout = 60  # per-connection socket timeout
+
+    def _discard_body(self):
+        """Consume a small unread request body so the response is not reset."""
+        if getattr(self, "_body_done", False):
+            return
+        self._body_done = True
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return
+        if not 0 < length <= 65536:
+            return
+        remaining = length
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+
     def _send(self, code, obj):
+        self._discard_body()
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
+    def _token_ok(self, required):
+        supplied = self.headers.get("X-API-Token")
+        if supplied is None:
+            if required:
+                self._send(401, {"error": "missing X-API-Token"})
+                return False
+            return True
+        if not hmac.compare_digest(supplied, TOKEN):
+            self._send(403, {"error": "invalid X-API-Token"})
+            return False
+        return True
+
+    def _origin_ok(self):
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        parsed = urlparse(origin)
+        port = self.server.server_address[1]
+        default_port = 443 if parsed.scheme == "https" else 80
+        if (parsed.scheme not in ("http", "https")
+                or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or (parsed.port or default_port) != port):
+            self._send(403, {"error": "cross-site request rejected",
+                             "origin": origin})
+            return False
+        return True
+
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler naming
-        if self.path.startswith("/files"):
-            from urllib.parse import parse_qs, urlparse
-            query = parse_qs(urlparse(self.path).query)
-            directory = query.get("dir", [REPO])[0]
+        parsed = urlparse(self.path)
+        if parsed.path == "/files":
+            if not self._token_ok(required=False):
+                return
+            query = parse_qs(parsed.query)
+            directory = query.get("dir", [UPLOADS])[0]
             try:
-                names = sorted(os.listdir(directory))
+                target = checked_file_dir(directory)
+                names = sorted(os.listdir(target))
+            except ValueError as exc:
+                return self._send(403, {"error": str(exc), "dir": directory})
             except OSError as exc:
                 return self._send(400, {"error": str(exc), "dir": directory})
-            return self._send(200, {"dir": directory, "files": names})
-        if self.path == "/health":
+            return self._send(200, {"dir": target, "files": names})
+        if parsed.path == "/health":
             return self._send(200, {"status": "ok", "umbra": UMBRA,
                                     "exists": os.path.exists(UMBRA),
                                     "profiles": list(PROFILES)})
-        if self.path.startswith("/job/"):
-            job_id = self.path[len("/job/"):]
+        if parsed.path.startswith("/job/"):
+            job_id = unquote(parsed.path[len("/job/"):])
             with LOCK:
+                cleanup_jobs_locked()
                 job = JOBS.get(job_id)
             if job is None:
                 return self._send(404, {"error": "unknown job"})
@@ -189,6 +462,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self, limit):
         """Read the request body bounded by limit, or send 400/413 and return None."""
+        self._body_done = True
         raw = self.headers.get("Content-Length")
         try:
             length = int(raw)
@@ -211,20 +485,33 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_POST(self):  # noqa: N802
-        if self.path == "/upload":
-            name = os.path.basename(self.headers.get("X-File-Name") or "input.bin")
-            if name in ("", ".", ".."):
-                name = "input.bin"
+        global ACTIVE_JOBS
+        parsed = urlparse(self.path)
+        if not self._origin_ok():
+            return
+        if parsed.path == "/upload":
+            if not self._token_ok(required=True):
+                return
+            try:
+                name = safe_upload_name(self.headers.get("X-File-Name") or "input.bin")
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)})
             data = self._body(MAX_UPLOAD)
             if data is None:
                 return
-            os.makedirs(UPLOADS, exist_ok=True)
-            path = os.path.join(UPLOADS, name)
-            with open(path, "wb") as fh:
-                fh.write(data)
-            return self._send(200, {"path": path, "size": len(data)})
-        if self.path != "/protect":
+            try:
+                path = write_upload(UPLOADS, name, data)
+            except OSError as exc:
+                return self._send(500, {"error": str(exc)})
+            return self._send(200, {"path": path, "name": os.path.basename(path),
+                                    "size": len(data)})
+        if parsed.path != "/protect":
             return self._send(404, {"error": "not found"})
+        if not self._token_ok(required=True):
+            return
+        if self.headers.get_content_type() != "application/json":
+            return self._send(415, {"error": "Content-Type must be application/json",
+                                    "content_type": self.headers.get("Content-Type")})
         body = self._body(MAX_JSON)
         if body is None:
             return
@@ -243,17 +530,38 @@ class Handler(BaseHTTPRequestHandler):
                                     "profile": payload["profile"],
                                     "profiles": list(PROFILES)})
         try:
-            build_command(dict(payload, output=payload["output"]))
+            build_command(dict(payload))
+            out_path, _root = checked_output_path(payload["output"])
         except ValueError as exc:
             return self._send(400, {"error": str(exc)})
+        payload = dict(payload, output=out_path)
         if not os.path.isfile(payload["input"]):
             return self._send(400, {"error": "input not found", "input": payload["input"]})
         if not os.path.exists(UMBRA):
             return self._send(400, {"error": "umbra.exe not built - run python build.py",
                                     "umbra": UMBRA})
-        job_id = uuid.uuid4().hex[:12]
-        threading.Thread(target=run_job, args=(job_id, payload), daemon=True).start()
-        return self._send(200, {"job": job_id})
+        with LOCK:
+            cleanup_jobs_locked()
+            if ACTIVE_JOBS >= MAX_CONCURRENT + MAX_QUEUE:
+                return self._send(429, {"error": "too many jobs",
+                                        "limit": MAX_CONCURRENT + MAX_QUEUE})
+            ACTIVE_JOBS += 1
+            job_id = uuid.uuid4().hex[:12]
+            JOBS[job_id] = {
+                "state": "queued", "returncode": None, "stdout": "", "stderr": "",
+                "command": [], "profile": payload["profile"],
+                "korean_gate": bool(payload.get("korean_gate")),
+                "created": time.time(),
+            }
+        try:
+            threading.Thread(target=job_worker, args=(job_id, payload),
+                             daemon=True).start()
+        except Exception:
+            with LOCK:
+                ACTIVE_JOBS = max(0, ACTIVE_JOBS - 1)
+                JOBS.pop(job_id, None)
+            raise
+        return self._send(200, {"job": job_id, "output": out_path})
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[api] " + (fmt % args) + "\n")
@@ -261,9 +569,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8077
+    os.makedirs(UPLOADS, exist_ok=True)
+    os.makedirs(OUTPUTS, exist_ok=True)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print("protect_api listening on http://127.0.0.1:%d (umbra: %s)"
           % (port, UMBRA), flush=True)
+    print("X-API-Token: %s" % TOKEN, flush=True)
+    print("file roots: %s" % ", ".join(FILE_ROOTS), flush=True)
+    print("output roots: %s" % ", ".join(OUTPUT_ROOTS), flush=True)
     server.serve_forever()
 
 
