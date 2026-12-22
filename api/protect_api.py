@@ -25,20 +25,28 @@ Korean-region gate (korean_gate):
   records the verdict of tools\\region_check.py --json in the job result.
 
 Security model:
+  * The token is never printed to stdout. At startup it is written to
+    %TEMP%\\umbra_api_token.txt (mode 0600; override the path with
+    UMBRA_API_TOKEN_FILE) or taken from UMBRA_API_TOKEN. POST /token/rotate
+    replaces it and rewrites the file (requires the current token).
+  * /files, /job/<id>, /upload, /protect and /token/rotate require the
+    X-API-Token header. Only /health is public.
   * GET /files only lists allowlisted roots (the uploads directory and the
     repository bench directory); real paths outside them are rejected.
-  * POST /protect only writes below allowlisted output roots; directories are
-    created only after that check.
+  * POST /protect only reads inputs below those same roots and only writes
+    below allowlisted output roots; directories are created only after that
+    check.
   * POST /protect requires Content-Type: application/json.
-  * POST /protect and /upload require the X-API-Token header (the token is
-    printed at startup, or set UMBRA_API_TOKEN). /files accepts it optionally.
   * POSTs carrying a cross-site Origin header are rejected.
+  * Requests are rate limited per client IP (120 per 60 s by default).
   * At most 4 jobs run concurrently, 64 more may wait, after that 429.
 
-Run:  python api\\protect_api.py [port]
-Default port 8077. The tool driven is build\\umbra.exe.
+Run:  python api\\protect_api.py [port] [--cert CERT --key KEY]
+Default port 8077 over HTTP; --cert/--key serve HTTPS instead. The tool
+driven is build\\umbra.exe.
 """
 
+import argparse
 import hmac
 import json
 import os
@@ -59,6 +67,8 @@ REGION_CHECK = os.path.join(REPO, "tools", "region_check.py")
 TEMP = tempfile.gettempdir()
 UPLOADS = os.path.join(TEMP, "umbra_api_uploads")
 OUTPUTS = os.path.join(TEMP, "umbra_api_outputs")
+TOKEN_FILE = (os.environ.get("UMBRA_API_TOKEN_FILE")
+              or os.path.join(TEMP, "umbra_api_token.txt"))
 
 # Only these trees may be listed by /files, and only these may be written by
 # /protect. Extra roots can be appended through the environment.
@@ -72,6 +82,7 @@ for _root in os.environ.get("UMBRA_API_OUTPUT_ROOTS", "").split(os.pathsep):
         OUTPUT_ROOTS.append(_root)
 
 TOKEN = os.environ.get("UMBRA_API_TOKEN") or secrets.token_hex(16)
+TOKEN_LOCK = threading.Lock()
 
 PROFILES = {
     "light": ["--decoys", "2"],
@@ -139,6 +150,18 @@ def checked_file_dir(path):
     return target
 
 
+def checked_input_path(path):
+    """Resolve a /protect input, rejecting anything outside FILE_ROOTS."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise ValueError("invalid input path")
+    target = _real(path)
+    if not _within(target, FILE_ROOTS):
+        raise ValueError("input is outside the allowed roots")
+    if not os.path.isfile(target):
+        raise ValueError("input not found or not a file")
+    return target
+
+
 def checked_output_path(path):
     """Resolve an output file, rejecting anything outside OUTPUT_ROOTS."""
     if not isinstance(path, str) or not path.strip():
@@ -199,6 +222,68 @@ def write_upload(directory, name, data):
             fh.write(data)
         return candidate
     raise OSError("could not allocate a unique upload name")
+
+
+# ---------------------------------------------------------------------------
+# Token file and rotation
+# ---------------------------------------------------------------------------
+
+def write_token_file(token, path=None):
+    """Write the API token to a 0600 file and return the path."""
+    path = path or TOKEN_FILE
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, token.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def rotate_token():
+    """Replace the API token, persist it, and return (token, path)."""
+    global TOKEN
+    with TOKEN_LOCK:
+        TOKEN = secrets.token_hex(16)
+        return TOKEN, write_token_file(TOKEN)
+
+
+# ---------------------------------------------------------------------------
+# Per-IP rate limiting
+# ---------------------------------------------------------------------------
+
+RATE_LIMIT = int(os.environ.get("UMBRA_API_RATE_LIMIT", "120"))
+RATE_WINDOW = float(os.environ.get("UMBRA_API_RATE_WINDOW", "60"))
+RATE_STATE = {}  # client IP -> [window start, request count]
+RATE_LOCK = threading.Lock()
+
+
+def rate_allow(ip, now=None):
+    """Count one request for ip; False once the window budget is used up."""
+    if RATE_LIMIT <= 0:
+        return True
+    now = time.time() if now is None else now
+    with RATE_LOCK:
+        entry = RATE_STATE.get(ip)
+        if entry is None or now - entry[0] >= RATE_WINDOW:
+            RATE_STATE[ip] = [now, 1]
+            allowed = True
+        elif entry[1] < RATE_LIMIT:
+            entry[1] += 1
+            allowed = True
+        else:
+            allowed = False
+        if len(RATE_STATE) > 1024:
+            for key in [k for k, v in RATE_STATE.items()
+                        if now - v[0] >= RATE_WINDOW]:
+                del RATE_STATE[key]
+        return allowed
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +416,7 @@ def run_job(job_id, payload):
         with LOCK:
             result["region"] = region
     try:
+        payload = dict(payload, input=checked_input_path(payload["input"]))
         cmd, options = build_command(payload)
         out_path, _root = checked_output_path(payload["output"])
         out_dir = os.path.dirname(out_path)
@@ -416,6 +502,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _rate_ok(self):
+        if rate_allow(self.client_address[0]):
+            return True
+        self._send(429, {"error": "rate limit exceeded", "limit": RATE_LIMIT,
+                         "window": RATE_WINDOW})
+        return False
+
     def _origin_ok(self):
         origin = self.headers.get("Origin")
         if not origin:
@@ -432,9 +525,11 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler naming
+        if not self._rate_ok():
+            return
         parsed = urlparse(self.path)
         if parsed.path == "/files":
-            if not self._token_ok(required=False):
+            if not self._token_ok(required=True):
                 return
             query = parse_qs(parsed.query)
             directory = query.get("dir", [UPLOADS])[0]
@@ -451,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
                                     "exists": os.path.exists(UMBRA),
                                     "profiles": list(PROFILES)})
         if parsed.path.startswith("/job/"):
+            if not self._token_ok(required=True):
+                return
             job_id = unquote(parsed.path[len("/job/"):])
             with LOCK:
                 cleanup_jobs_locked()
@@ -486,9 +583,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         global ACTIVE_JOBS
+        if not self._rate_ok():
+            return
         parsed = urlparse(self.path)
         if not self._origin_ok():
             return
+        if parsed.path == "/token/rotate":
+            if not self._token_ok(required=True):
+                return
+            token, path = rotate_token()
+            return self._send(200, {"rotated": True, "token": token,
+                                    "token_file": path})
         if parsed.path == "/upload":
             if not self._token_ok(required=True):
                 return
@@ -532,11 +637,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             build_command(dict(payload))
             out_path, _root = checked_output_path(payload["output"])
+            in_path = checked_input_path(payload["input"])
         except ValueError as exc:
             return self._send(400, {"error": str(exc)})
-        payload = dict(payload, output=out_path)
-        if not os.path.isfile(payload["input"]):
-            return self._send(400, {"error": "input not found", "input": payload["input"]})
+        payload = dict(payload, input=in_path, output=out_path)
         if not os.path.exists(UMBRA):
             return self._send(400, {"error": "umbra.exe not built - run python build.py",
                                     "umbra": UMBRA})
@@ -567,14 +671,39 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[api] " + (fmt % args) + "\n")
 
 
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Umbra protection Web API")
+    parser.add_argument("port", nargs="?", type=int, default=8077)
+    parser.add_argument("--cert", help="TLS certificate chain (PEM); enables HTTPS")
+    parser.add_argument("--key", help="TLS private key (PEM)")
+    args = parser.parse_args(argv)
+    if args.key and not args.cert:
+        parser.error("--key requires --cert")
+    return args
+
+
+def make_server(port, cert=None, key=None):
+    """Bind the handler on loopback, wrapping the socket for HTTPS if asked."""
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    scheme = "http"
+    if cert:
+        import ssl
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    return server, scheme
+
+
 def main():
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8077
+    args = parse_args()
     os.makedirs(UPLOADS, exist_ok=True)
     os.makedirs(OUTPUTS, exist_ok=True)
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print("protect_api listening on http://127.0.0.1:%d (umbra: %s)"
-          % (port, UMBRA), flush=True)
-    print("X-API-Token: %s" % TOKEN, flush=True)
+    token_file = write_token_file(TOKEN)
+    server, scheme = make_server(args.port, args.cert, args.key)
+    print("protect_api listening on %s://127.0.0.1:%d (umbra: %s)"
+          % (scheme, args.port, UMBRA), flush=True)
+    print("API token written to: %s" % token_file, flush=True)
     print("file roots: %s" % ", ".join(FILE_ROOTS), flush=True)
     print("output roots: %s" % ", ".join(OUTPUT_ROOTS), flush=True)
     server.serve_forever()
