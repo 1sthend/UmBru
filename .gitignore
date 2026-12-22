@@ -1,20 +1,12 @@
 # build outputs
-bin/
-obj/
 build/
-Temp/
+*.exe
 *.obj
 *.bin
-*.exe
-*.dll
-*.lib
-*.exp
 *.pdb
 *.ilk
-*.map
-
-# generated dropper payload
-dropper/payload.h
+*.lib
+*.exp
 
 # python
 __pycache__/

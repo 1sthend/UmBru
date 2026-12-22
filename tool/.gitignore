@@ -1,6 +1,0 @@
-build/
-*.exe
-*.obj
-*.pdb
-*.bin
-__pycache__/

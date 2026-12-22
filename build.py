@@ -9,8 +9,8 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(ROOT, "build")
 STUB = os.path.join(ROOT, "stub")
-DROPPER = os.path.join(ROOT, "dropper")
 SRC = os.path.join(ROOT, "src")
+TOOLS = os.path.join(ROOT, "tools")
 
 STUB_SOURCES = ["stub.cpp", "region_check.cpp", "anti_debug.cpp", "anti_vm.cpp",
                 "anti_hook.cpp", "integrity.cpp", "pcs.cpp",
@@ -120,6 +120,8 @@ def build_cli(env):
     out = os.path.join(BUILD, "cli")
     os.makedirs(out, exist_ok=True)
     sources = sorted(glob.glob(os.path.join(SRC, "*.cpp")))
+    sources = [path for path in sources
+               if os.path.basename(path) != "dropper.cpp"]
     if not sources:
         raise SystemExit("no sources in %s" % SRC)
     run(["cl"] + CLI_FLAGS + ["/Fo" + out + "\\",
@@ -130,11 +132,11 @@ def build_dropper(env, payload):
     out = os.path.join(BUILD, "dropper")
     os.makedirs(out, exist_ok=True)
     header = os.path.join(out, "payload.h")
-    run([sys.executable, os.path.join(DROPPER, "make_payload.py"),
-         payload, header], env, cwd=DROPPER)
+    run([sys.executable, os.path.join(TOOLS, "make_payload.py"),
+         payload, header], env, cwd=TOOLS)
     run(["cl"] + DROPPER_FLAGS + ["/I" + out, "/Fo" + out + "\\",
-         "/Fe:" + os.path.join(out, "dropper.exe"),
-         os.path.join(DROPPER, "dropper.cpp")], env, cwd=ROOT)
+         "/Fe:" + os.path.join(BUILD, "dropper.exe"),
+         os.path.join(SRC, "dropper.cpp")], env, cwd=ROOT)
 
 
 def main():
