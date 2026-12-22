@@ -15,7 +15,6 @@ stub\       freestanding first-stage stub sources, build_stub.py,
             third-party\lzma
 tools\      Python pipeline and PE tooling (pipeline.py, umbra_post.py,
             make_payload.py, ...)
-api\        protection web API (protect_api.py)
 bench\      benchmarks (bench.py, charts.py)
 build.py    Release build driver
 build\      outputs (umbra.exe, dropper.exe, stub\<arch>\stub.bin)
@@ -103,29 +102,6 @@ Stub runtime configuration is written into the stub slot area: bit 0 = enforce t
 ## Dropper
 
 `build\dropper.exe` carries its payload as a C array XOR-encrypted with the xorshift32 keystream seeded with `0x12345678` (`tools\make_payload.py` generates `payload.h`; `src\dropper.cpp` decodes it). It writes the payload to `%TEMP%`, runs it, waits for it and returns the payload exit code.
-
-## API
-
-`api\protect_api.py` is a protection web API that uses only the standard library.
-
-```
-python api\protect_api.py [port]    # default 8077
-```
-
-| endpoint | description |
-|---|---|
-| `GET /health` | status, `umbra.exe` path/existence, profile list |
-| `GET /files?dir=...` | directory listing for the file picker |
-| `POST /upload` | store an uploaded file (`X-File-Name` header), returns `{"path": ...}` |
-| `POST /protect` | start a job: `{"input", "output", "profile"}` -> `{"job": ...}` |
-| `GET /job/<id>` | `running/done/error`, returncode, options, stdout, stderr |
-
-Profiles are `light`, `medium` and `max` (the benchmark profiles); `custom` takes explicit `options`. `seed`, `args` and `korean_gate` are accepted too.
-
-```
-curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
-  -d "{\"input\":\"bench\\out\\strings64.light.exe\",\"output\":\"out\\protected.exe\",\"profile\":\"max\",\"seed\":\"1234ABCD\"}"
-```
 
 ## Benchmarks
 

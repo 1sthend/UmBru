@@ -15,7 +15,6 @@ stub\       独立存根(第一阶段)源码、build_stub.py、
             third-party\lzma
 tools\      Python 流水线与 PE 工具 (pipeline.py, umbra_post.py,
             make_payload.py, ...)
-api\        保护 Web API (protect_api.py)
 bench\      基准测试 (bench.py, charts.py)
 build.py    Release 构建驱动
 build\      输出 (umbra.exe, dropper.exe, stub\<arch>\stub.bin)
@@ -102,29 +101,6 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 ## 投放器
 
 `build\dropper.exe` 以内嵌 C 数组保存载荷，该数组用种子为 `0x12345678` 的 xorshift32 密钥流做 XOR 加密（`tools\make_payload.py` 生成 `payload.h`，`src\dropper.cpp` 解码）。它把载荷写到 `%TEMP%`，运行并等待，然后返回载荷的退出码。
-
-## API
-
-`api\protect_api.py` 是仅使用标准库的保护 Web API。
-
-```
-python api\protect_api.py [port]    # 默认 8077
-```
-
-| 端点 | 说明 |
-|---|---|
-| `GET /health` | 状态、`umbra.exe` 路径/是否存在、配置档列表 |
-| `GET /files?dir=...` | 供文件选择器使用的目录列表 |
-| `POST /upload` | 保存上传文件（`X-File-Name` 头），返回 `{"path": ...}` |
-| `POST /protect` | 启动保护任务：`{"input", "output", "profile"}` -> `{"job": ...}` |
-| `GET /job/<id>` | `running/done/error`、returncode、options、stdout、stderr |
-
-配置档与基准测试相同：`light`、`medium`、`max`；`custom` 通过 `options` 直接指定。也接受 `seed`、`args` 和 `korean_gate`。
-
-```
-curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
-  -d "{\"input\":\"bench\\out\\strings64.light.exe\",\"output\":\"out\\protected.exe\",\"profile\":\"max\",\"seed\":\"1234ABCD\"}"
-```
 
 ## 基准测试
 

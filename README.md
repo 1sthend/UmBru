@@ -15,7 +15,6 @@ stub\       프리스탠딩 1단계 스텁 소스, build_stub.py,
             third-party\lzma
 tools\      Python 파이프라인과 PE 도구 (pipeline.py, umbra_post.py,
             make_payload.py, ...)
-api\        보호 웹 API (protect_api.py)
 bench\      벤치마크 (bench.py, charts.py)
 build.py    Release 빌드 드라이버
 build\      출력 (umbra.exe, dropper.exe, stub\<arch>\stub.bin)
@@ -105,30 +104,6 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 `build\dropper.exe`는 xorshift32(시드 `0x12345678`) 키스트림으로 XOR 암호화한
 C 배열 페이로드를 담습니다(`tools\make_payload.py`가 `payload.h` 생성,
 `src\dropper.cpp`가 디코드). `%TEMP%`에 쓰고 실행한 뒤 종료 코드를 반환합니다.
-
-## API
-
-`api\protect_api.py`는 표준 라이브러리만 쓰는 보호 웹 API입니다.
-
-```
-python api\protect_api.py [port]    # 기본 8077
-```
-
-| 엔드포인트 | 설명 |
-|---|---|
-| `GET /health` | 상태, `umbra.exe` 경로/존재 여부, 프로필 목록 |
-| `GET /files?dir=...` | 파일 선택용 디렉터리 목록 |
-| `POST /upload` | 파일 업로드 저장 (`X-File-Name` 헤더), `{"path": ...}` 반환 |
-| `POST /protect` | 보호 작업 시작: `{"input", "output", "profile"}` -> `{"job": ...}` |
-| `GET /job/<id>` | `running/done/error`, returncode, options, stdout, stderr |
-
-프로필은 벤치마크와 같은 `light`, `medium`, `max`이고 `custom`은 `options`로
-직접 지정합니다. `seed`, `args`, `korean_gate`도 받습니다.
-
-```
-curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
-  -d "{\"input\":\"bench\\out\\strings64.light.exe\",\"output\":\"out\\protected.exe\",\"profile\":\"max\",\"seed\":\"1234ABCD\"}"
-```
 
 ## 벤치마크
 

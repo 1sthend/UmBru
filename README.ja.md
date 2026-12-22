@@ -15,7 +15,6 @@ stub\       フリースタンディング第一段階スタブのソース、bu
             third-party\lzma
 tools\      Python パイプラインと PE ツール (pipeline.py, umbra_post.py,
             make_payload.py, ...)
-api\        保護 Web API (protect_api.py)
 bench\      ベンチマーク (bench.py, charts.py)
 build.py    Release ビルドドライバー
 build\      出力 (umbra.exe, dropper.exe, stub\<arch>\stub.bin)
@@ -104,29 +103,6 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 ## ドロッパー
 
 `build\dropper.exe` は xorshift32 (シード `0x12345678`) キーストリームで XOR 暗号化した C 配列ペイロードを保持します (`tools\make_payload.py` が `payload.h` を生成し、`src\dropper.cpp` がデコード)。ペイロードを `%TEMP%` に書き込み、実行して待機し、終了コードを返します。
-
-## API
-
-`api\protect_api.py` は標準ライブラリのみを使う保護 Web API です。
-
-```
-python api\protect_api.py [port]    # 既定 8077
-```
-
-| エンドポイント | 説明 |
-|---|---|
-| `GET /health` | 状態、`umbra.exe` のパス/有無、プロファイル一覧 |
-| `GET /files?dir=...` | ファイル選択用のディレクトリ一覧 |
-| `POST /upload` | アップロードを保存 (`X-File-Name` ヘッダー)、`{"path": ...}` を返す |
-| `POST /protect` | 保護ジョブ開始: `{"input", "output", "profile"}` -> `{"job": ...}` |
-| `GET /job/<id>` | `running/done/error`、returncode、options、stdout、stderr |
-
-プロファイルはベンチマークと同じ `light`、`medium`、`max` で、`custom` は `options` で直接指定します。`seed`、`args`、`korean_gate` も受け付けます。
-
-```
-curl -X POST http://127.0.0.1:8077/protect -H "Content-Type: application/json" ^
-  -d "{\"input\":\"bench\\out\\strings64.light.exe\",\"output\":\"out\\protected.exe\",\"profile\":\"max\",\"seed\":\"1234ABCD\"}"
-```
 
 ## ベンチマーク
 
