@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" font-family="Segoe UI, Arial, sans-serif">
+<rect width="760" height="380" fill="#ffffff"/>
+<text x="70" y="28" font-size="16" font-weight="600" fill="#222">Binary size per target (KiB)</text>
+<text x="18" y="185" font-size="12" fill="#555" text-anchor="middle" transform="rotate(-90 18 185)">KiB</text>
+<line x1="70" y1="320.0" x2="740" y2="320.0" stroke="#e3e3e3"/>
+<text x="64" y="324.0" font-size="11" fill="#555" text-anchor="end">0</text>
+<line x1="70" y1="266.0" x2="740" y2="266.0" stroke="#e3e3e3"/>
+<text x="64" y="270.0" font-size="11" fill="#555" text-anchor="end">200</text>
+<line x1="70" y1="212.0" x2="740" y2="212.0" stroke="#e3e3e3"/>
+<text x="64" y="216.0" font-size="11" fill="#555" text-anchor="end">400</text>
+<line x1="70" y1="158.0" x2="740" y2="158.0" stroke="#e3e3e3"/>
+<text x="64" y="162.0" font-size="11" fill="#555" text-anchor="end">600</text>
+<line x1="70" y1="104.0" x2="740" y2="104.0" stroke="#e3e3e3"/>
+<text x="64" y="108.0" font-size="11" fill="#555" text-anchor="end">800</text>
+<line x1="70" y1="50.0" x2="740" y2="50.0" stroke="#e3e3e3"/>
+<text x="64" y="54.0" font-size="11" fill="#555" text-anchor="end">1000</text>
+<rect x="92.3" y="193.9" width="38.4" height="126.1" fill="#8a8f98"><title>strings64: 467</title></rect>
+<text x="111.5" y="189.9" font-size="9" fill="#333" text-anchor="middle">467</text>
+<rect x="137.0" y="167.7" width="38.4" height="152.3" fill="#4f9dde"><title>strings64: 564</title></rect>
+<text x="156.2" y="163.7" font-size="9" fill="#333" text-anchor="middle">564</text>
+<rect x="181.7" y="168.3" width="38.4" height="151.7" fill="#e0a23c"><title>strings64: 562</title></rect>
+<text x="200.9" y="164.3" font-size="9" fill="#333" text-anchor="middle">562</text>
+<rect x="226.3" y="167.7" width="38.4" height="152.3" fill="#c65b5b"><title>strings64: 564</title></rect>
+<text x="245.5" y="163.7" font-size="9" fill="#333" text-anchor="middle">564</text>
+<text x="181.7" y="340" font-size="12" fill="#222" text-anchor="middle">strings64</text>
+<rect x="315.7" y="210.3" width="38.4" height="109.7" fill="#8a8f98"><title>handle64: 406</title></rect>
+<text x="334.9" y="206.3" font-size="9" fill="#333" text-anchor="middle">406</text>
+<rect x="360.3" y="184.1" width="38.4" height="135.9" fill="#4f9dde"><title>handle64: 504</title></rect>
+<text x="379.5" y="180.1" font-size="9" fill="#333" text-anchor="middle">504</text>
+<rect x="405.0" y="180.7" width="38.4" height="139.3" fill="#e0a23c"><title>handle64: 516</title></rect>
+<text x="424.2" y="176.7" font-size="9" fill="#333" text-anchor="middle">516</text>
+<rect x="449.7" y="175.4" width="38.4" height="144.6" fill="#c65b5b"><title>handle64: 536</title></rect>
+<text x="468.9" y="171.4" font-size="9" fill="#333" text-anchor="middle">536</text>
+<text x="405.0" y="340" font-size="12" fill="#222" text-anchor="middle">handle64</text>
+<rect x="539.0" y="123.9" width="38.4" height="196.1" fill="#8a8f98"><title>procdump64: 726</title></rect>
+<text x="558.2" y="119.9" font-size="9" fill="#333" text-anchor="middle">726</text>
+<rect x="583.7" y="97.2" width="38.4" height="222.8" fill="#4f9dde"><title>procdump64: 825</title></rect>
+<text x="602.9" y="93.2" font-size="9" fill="#333" text-anchor="middle">825</text>
+<rect x="628.3" y="97.4" width="38.4" height="222.6" fill="#e0a23c"><title>procdump64: 824</title></rect>
+<text x="647.5" y="93.4" font-size="9" fill="#333" text-anchor="middle">824</text>
+<rect x="673.0" y="96.8" width="38.4" height="223.2" fill="#c65b5b"><title>procdump64: 826</title></rect>
+<text x="692.2" y="92.8" font-size="9" fill="#333" text-anchor="middle">826</text>
+<text x="628.3" y="340" font-size="12" fill="#222" text-anchor="middle">procdump64</text>
+<line x1="70" y1="320" x2="740" y2="320" stroke="#999"/>
+<rect x="70" y="354" width="12" height="12" fill="#8a8f98"/>
+<text x="86" y="364" font-size="12" fill="#333">baseline</text>
+<rect x="180" y="354" width="12" height="12" fill="#4f9dde"/>
+<text x="196" y="364" font-size="12" fill="#333">light</text>
+<rect x="290" y="354" width="12" height="12" fill="#e0a23c"/>
+<text x="306" y="364" font-size="12" fill="#333">medium</text>
+<rect x="400" y="354" width="12" height="12" fill="#c65b5b"/>
+<text x="416" y="364" font-size="12" fill="#333">max</text>
+</svg>

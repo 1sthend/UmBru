@@ -1,0 +1,10 @@
+target,profile,options,protect_ms,base_size,out_size,size_ratio,base_ms,prot_ms,runtime_delta_ms,runtime_delta_pct,score,base_exit,prot_exit
+strings64,light,--decoys 2,552.4,478088,577536,1.208,62.5,421.0,358.5,574.1,8.949,0,0
+strings64,medium,--import-protect --resource-protect --decoys 4,470.4,478088,575488,1.204,62.5,551.3,488.8,782.7,13.031,0,0
+strings64,max,--import-protect --resource-protect --integrity --guard --lzma --fake-sections 2 --decoys 8,827.8,478088,577536,1.208,62.5,563.4,500.9,802.1,18.229,0,0
+handle64,light,--decoys 2,613.3,416144,515584,1.239,38.7,445.3,406.6,1049.6,13.735,1,1
+handle64,medium,--import-protect --resource-protect --decoys 4,462.7,416144,528384,1.27,38.7,340.1,301.3,777.9,13.049,1,1
+handle64,max,--import-protect --resource-protect --integrity --guard --lzma --fake-sections 2 --decoys 8,1137.9,416144,548352,1.318,38.7,507.0,468.2,1208.7,22.405,1,1
+procdump64,light,--decoys 2,382.1,743752,844800,1.136,44.9,430.5,385.5,858.0,11.716,4294967295,4294967295
+procdump64,medium,--import-protect --resource-protect --decoys 4,301.3,743752,844288,1.135,44.9,357.8,312.8,696.2,12.098,4294967295,4294967295
+procdump64,max,--import-protect --resource-protect --integrity --guard --lzma --fake-sections 2 --decoys 8,411.4,743752,846336,1.138,44.9,370.1,325.2,723.8,17.376,4294967295,4294967295

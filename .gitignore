@@ -12,6 +12,13 @@ build/
 __pycache__/
 *.py[cod]
 
+# benchmark inputs/outputs (Sysinternals binaries, protected copies)
+bench/Strings/
+bench/Handle/
+bench/Procdump/
+bench/out/
+bench/*.zip
+
 # editor / OS noise
 .vs/
 *.user
