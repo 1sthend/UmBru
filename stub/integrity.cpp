@@ -17,51 +17,18 @@ u32 integrity_tag(const u8 *data, u32 size, const u8 key[32], u8 out[32])
 	return 0;
 }
 
-#if IS64
-
 static u64 self_image_base(void)
 {
-	 
-	 
-	 
-	u8 *here = (u8 *)((u64)&self_image_base & ~0xFFFULL);
-	for (u32 i = 0; i < 0x10000; i++, here -= 0x1000) {
-		if (here[0] != 'M' || here[1] != 'Z')
-			continue;
-		u32 nt = *(u32 *)(here + 0x3c);
-		if (nt >= 0x1000 || here[nt] != 'P' || here[nt + 1] != 'E' ||
-		    here[nt + 2] != 0 || here[nt + 3] != 0)
-			continue;
-		u32 soi = *(u32 *)(here + nt + 24 + 56);
-		if ((u64)here + soi > (u64)&self_image_base)
-			return (u64)here;
-	}
-	return (u64)&self_image_base & ~0xFFFFULL;
-}
-
+	// PEB->ImageBaseAddress: no page walk over unmapped gaps, and no wrong
+	// base for images larger than the 256MB search window.
+#if IS64
+	u8 *peb = (u8 *)__readgsqword(0x60);
+	return *(u64 *)(peb + 0x10);
 #else
-
-  
-  
-__declspec(noinline) static u64 self_image_base(void)
-{
-	u8 *seed = (u8 *)_ReturnAddress();
-	u8 *here = (u8 *)((u32)seed & ~0xFFFu);
-	for (u32 i = 0; i < 0x10000; i++, here -= 0x1000) {
-		if (here[0] != 'M' || here[1] != 'Z')
-			continue;
-		u32 nt = *(u32 *)(here + 0x3c);
-		if (nt >= 0x1000 || here[nt] != 'P' || here[nt + 1] != 'E' ||
-		    here[nt + 2] != 0 || here[nt + 3] != 0)
-			continue;
-		u32 soi = *(u32 *)(here + nt + 24 + 56);
-		if ((u32)here + soi > (u32)seed)
-			return (u64)here;
-	}
-	return (u64)((u32)seed & ~0xFFFFu);
-}
-
+	u8 *peb = (u8 *)__readfsdword(0x30);
+	return (u64)*(u32 *)(peb + 0x08);
 #endif
+}
 
 static void table_magic(const u8 key[32], const char *tag, u32 tag_len,
                         u8 out[4])

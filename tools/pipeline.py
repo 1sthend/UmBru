@@ -173,9 +173,9 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, key):
         argv.append("--keep-crt")
     if args.scrub_delay:
         argv.append("--scrub-delay")
-    config = 2 if args.korean_gate else 0
-    if config:
-        argv += ["--stub-config", hex(config)]
+    # bit 0 = enforce the decision engine, bit 1 = region gate
+    config = 1 | (2 if args.korean_gate else 0)
+    argv += ["--stub-config", hex(config)]
     stages.append(stage("inflate", argv, "inject stub and decoy sections"))
     current = packed
 

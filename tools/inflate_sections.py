@@ -39,20 +39,38 @@ GUARD_XFG_ENABLED = 0x00800000
 GUARD_CASTGUARD_PRESENT = 0x01000000
 
 
+class PeError(Exception):
+    pass
+
+
+def need(d, off, size, what):
+    if off < 0 or size < 0 or off > len(d) - size:
+        raise PeError("%s at 0x%X (+0x%X) is outside the %d-byte file"
+                      % (what, off, size, len(d)))
+
+
 def parse(d):
+    if len(d) < 0x40:
+        raise PeError("file too small for a DOS header (%d bytes)" % len(d))
     e = struct.unpack_from("<I", d, 0x3C)[0]
-    assert d[e:e + 4] == b"PE\0\0"
+    need(d, e, 24, "PE header")
+    if d[e:e + 4] != b"PE\0\0":
+        raise PeError("bad PE signature at 0x%X" % e)
     machine = struct.unpack_from("<H", d, e + 4)[0]
     nsec = struct.unpack_from("<H", d, e + 6)[0]
     soh = struct.unpack_from("<H", d, e + 20)[0]
     opt = e + 24
+    need(d, opt, 64, "optional header")
     magic = struct.unpack_from("<H", d, opt)[0]
+    if magic not in (0x10B, 0x20B):
+        raise PeError("unknown optional-header magic 0x%X" % magic)
     pe32p = magic == 0x20B
     sa, fa = struct.unpack_from("<II", d, opt + 32)
     soi = struct.unpack_from("<I", d, opt + 56)[0]
     sohdr = struct.unpack_from("<I", d, opt + 60)[0]
     entry = struct.unpack_from("<I", d, opt + 16)[0]
     sec = opt + soh
+    need(d, sec, 40 * nsec, "section table (%d entries)" % nsec)
     sections = []
     for i in range(nsec):
         o = sec + 40 * i
@@ -61,17 +79,35 @@ def parse(d):
         chars = struct.unpack_from("<I", d, o + 36)[0]
         sections.append(dict(off=o, name=name, vs=vs, va=va, rs=rs, rp=rp,
                              chars=chars))
-    image_base = struct.unpack_from("<Q" if pe32p else "<I", d, opt + (24 if pe32p else 28))[0]
+    ib_off = opt + (24 if pe32p else 28)
+    need(d, ib_off, 8 if pe32p else 4, "image base")
+    image_base = struct.unpack_from("<Q" if pe32p else "<I", d, ib_off)[0]
+    ndirs = 0
+    ndirs_off = opt + (108 if pe32p else 92)
+    if ndirs_off + 4 <= len(d):
+        ndirs = struct.unpack_from("<I", d, ndirs_off)[0]
     dd = opt + (112 if pe32p else 96)
-    tls_rva, tls_size = struct.unpack_from("<II", d, dd + 9 * 8)
+    tls_rva, tls_size = 0, 0
+    if ndirs > 9 and dd + 10 * 8 <= len(d):
+        tls_rva, tls_size = struct.unpack_from("<II", d, dd + 9 * 8)
     pe = dict(e=e, machine=machine, nsec=nsec, soh=soh, opt=opt,
               pe32p=pe32p, sa=sa, fa=fa, size_of_image=soi,
               size_of_headers=sohdr, entry=entry, sec=sec,
               sections=sections, image_base=image_base, tls=None)
     if tls_rva:
-        toff = rva_to_off(pe, tls_rva, 24 if pe32p else 16)
         ptr = 8 if pe32p else 4
-        if toff is not None:
+        # bytes actually read: AddressOfIndex at +16/+8 and
+        # AddressOfCallBacks at +24/+12
+        tls_len = 32 if pe32p else 16
+        fmt = "<Q" if ptr == 8 else "<I"
+        toff = rva_to_off(pe, tls_rva, tls_len)
+
+        def read_ptr(o):
+            if o is None or o < 0 or o > len(d) - ptr:
+                return None
+            return struct.unpack_from(fmt, d, o)[0]
+
+        if toff is not None and toff + tls_len <= len(d):
             if pe32p:
                 index_va = struct.unpack_from("<Q", d, toff + 16)[0]
                 cb_va = struct.unpack_from("<Q", d, toff + 24)[0]
@@ -80,6 +116,10 @@ def parse(d):
                 cb_va = struct.unpack_from("<I", d, toff + 12)[0]
             cb_rva = cb_va - image_base if cb_va >= image_base else cb_va
             index_rva = index_va - image_base if index_va >= image_base else index_va
+            # the stub dereferences AddressOfIndex in the image; reject values
+            # outside SizeOfImage instead of handing it an unmapped RVA
+            if index_rva >= soi or soi - index_rva < 4:
+                index_rva = 0
             first = 0
             callbacks = []
             if cb_rva:
@@ -87,12 +127,15 @@ def parse(d):
                 if coff is not None:
                     off = coff
                     while len(callbacks) < 64:
-                        value = struct.unpack_from("<Q" if ptr == 8 else "<I", d, off)[0]
-                        if not value:
+                        # each entry must still be mapped file data: a
+                        # truncated array must not walk past the section/file
+                        entry_off = rva_to_off(pe, cb_rva + (off - coff), ptr)
+                        value = read_ptr(entry_off)
+                        if value is None or not value:
                             break
                         callbacks.append(value - image_base if value >= image_base else value)
-                        off += ptr
-                    first = struct.unpack_from("<Q" if ptr == 8 else "<I", d, coff)[0]
+                        off = entry_off + ptr
+                    first = read_ptr(coff) or 0
             first_rva = first - image_base if first >= image_base else first
             pe["tls"] = dict(directory_rva=tls_rva, index_va=index_va,
                              index_rva=index_rva, callbacks_va=cb_va,
@@ -852,7 +895,9 @@ def main():
         def resolve_target(spec):
             s = spec.strip()
             if s.startswith(("stub+", "stub:", "stub-")):
-                return cfg_state["stub_rva"] + int(s[5:], 0)
+                # keep the sign: "stub-0x4C0" is an offset below the stub
+                offset = int(s[4:], 0) if s[4] in "+-" else int(s[5:], 0)
+                return cfg_state["stub_rva"] + offset
             kind = None
             if ":" in s:
                 prefix, rest = s.split(":", 1)
@@ -1002,4 +1047,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except PeError as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        sys.exit(1)

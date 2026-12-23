@@ -413,7 +413,8 @@ extern "C" void *as_find_module(u32 dll_hash)
  
 static const u8 NXIT_POOL_NONCE[12] = { 'N','X','I','T','-','P','O','O','L',0,0,0 };
 
-static void *load_dll_from_pool(const u8 *pool, const u8 key[32], u32 want,
+static void *load_dll_from_pool(const u8 *pool, u32 pool_size,
+                                const u8 key[32], u32 want,
                                 tLoadLibraryA load)
 {
 	if (!load || !pool)
@@ -423,7 +424,7 @@ static void *load_dll_from_pool(const u8 *pool, const u8 key[32], u32 want,
 	u32 h = FNV_OFFSET;
 	ucrypto::ChaCha20 stream;
 	stream.init(key, NXIT_POOL_NONCE, 0);
-	for (u32 i = 0; i < 4096; i++) {
+	for (u32 i = 0; i < pool_size; i++) {
 		u8 c = pool[i] ^ stream.next_byte();
 		if (c == 0) {
 			if (n && h == want) {
@@ -464,7 +465,8 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 {
 	if (!table_rva)
 		return true;  
-	if (!vp || !load || table_rva >= size_of_image)
+	if (!vp || !load || table_rva >= size_of_image ||
+	    size_of_image - table_rva < sizeof(NXIT_HEADER))
 		return false;
 	NXIT_HEADER *h = (NXIT_HEADER *)(image + table_rva);
 	u8 magic[4];
@@ -478,8 +480,24 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 	 
 	u64 pool_off = (u64)table_rva + sizeof(NXIT_HEADER) +
 	               (u64)count * sizeof(NXIT_RECORD);
-	if (pool_off + 4096 > size_of_image)
+	// The NXIT header, records and DLL-name pool are one appended section, so
+	// the pool ends at the section's virtual end - not at a fixed 4KB guess.
+	u32 pool_end = size_of_image;
+	u32 nt = *(u32 *)(image + 0x3c);
+	u16 section_count = *(u16 *)(image + nt + 6);
+	u8 *section = image + nt + 24 + *(u16 *)(image + nt + 20);
+	for (u16 i = 0; i < section_count; i++, section += 40) {
+		u32 vsize = *(u32 *)(section + 8);
+		u32 vaddr = *(u32 *)(section + 12);
+		if (table_rva >= vaddr && table_rva - vaddr < vsize) {
+			u32 end = vaddr + vsize;
+			pool_end = (end > size_of_image || end < vaddr) ? size_of_image : end;
+			break;
+		}
+	}
+	if (pool_off > pool_end)
 		return false;
+	u32 pool_size = (u32)(pool_end - pool_off);
 	u32 salt = key_derive32(h->key, "NXIT-SALT", 9);
 	NXIT_RECORD *rec = (NXIT_RECORD *)(h + 1);
 	u8 *pool = (u8 *)(rec + count);
@@ -498,7 +516,7 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 		         ((fh_raw ^ salt) & 0x7FFFFFFFu);
 		void *mod = find_loaded_module_hash(dh);
 		if (!mod)
-			mod = load_dll_from_pool(pool, h->key, dh, load);
+			mod = load_dll_from_pool(pool, pool_size, h->key, dh, load);
 		if (!mod)
 			return false;
 		void *fn;
@@ -854,9 +872,9 @@ static __declspec(noinline) u8 *find_self_section(u8 *image, u32 nt, u16 count,
  
  
 /* Relocate the position-independent blob's absolute fixups in place.
- * Each touched page is raised to RW only for the duration of the write and
- * put back to RX afterwards, so the stub keeps executing from RX pages
- * (the page the patch loop itself runs from is the only RWX fallback). */
+ * Each touched page is raised to RWX only for the duration of the write and
+ * put back to its previous protection afterwards; the pass itself runs from
+ * the section it patches, so the pages must stay executable while written. */
 static __declspec(noinline) void patch_abs_relocs(u8 *base, u32 size,
                                                  tVirtualProtect vp)
 {
@@ -867,7 +885,6 @@ static __declspec(noinline) void patch_abs_relocs(u8 *base, u32 size,
 	u32 count = *(u32 *)(base + 4);
 	if (count > (size - 12) / 8)
 		return;
-	u32 self_page = (u32)(size_t)&patch_abs_relocs & ~0xFFFu;
 	u32 pages = (size + 0xFFFu) >> 12;
 	for (u32 p = 0; p < pages; p++) {
 		u32 start = p << 12;
@@ -877,17 +894,17 @@ static __declspec(noinline) void patch_abs_relocs(u8 *base, u32 size,
 		int need = p == 0; /* the magic word itself is rewritten */
 		for (u32 i = 0; i < count && !need; i++) {
 			u32 site = *(u32 *)(base + 12 + i * 8);
-			if (site >= start && site + 4 <= start + len)
+			/* the fixup site holds a pointer: a pointer may straddle
+			 * a page boundary, so test for overlap, not containment */
+			if (site < start + len && site + (u32)sizeof(size_t) > start)
 				need = 1;
 		}
 		if (!need)
 			continue;
-		/* If a fixup lives on the page this loop runs from, the page
-		 * must stay executable while it is written (it is restored to
-		 * RX before returning). */
-		u32 prot = (((u32)(size_t)(base + start)) & ~0xFFFu) == self_page
-		               ? 0x40u  /* PAGE_EXECUTE_READWRITE */
-		               : 0x04u; /* PAGE_READWRITE */
+		/* The loop runs from the section it patches and its own page
+		 * has not been rebased yet, so keep every touched page
+		 * executable while it is written (restored afterwards). */
+		u32 prot = 0x40u; /* PAGE_EXECUTE_READWRITE */
 		u32 old = 0;
 		if (!vp(base + start, len, prot, &old))
 			return;
@@ -896,13 +913,24 @@ static __declspec(noinline) void patch_abs_relocs(u8 *base, u32 size,
 		for (u32 i = 0; i < count; i++) {
 			u32 site = *(u32 *)(base + 12 + i * 8);
 			u32 target = *(u32 *)(base + 16 + i * 8);
-			if (site >= start && site + 4 <= start + len)
-				*(u32 *)(base + site) = (u32)(size_t)base + target;
+			size_t value = (size_t)base + target;
+			const u8 *bytes = (const u8 *)&value;
+			for (u32 b = 0; b < sizeof(size_t); b++) {
+				u32 at = site + b;
+				if (at >= start && at < start + len)
+					base[at] = bytes[b];
+			}
 		}
 		u32 tmp = 0;
 		vp(base + start, len, old, &tmp);
 	}
-	*(u32 *)base = FP_ABS_MAGIC_DONE;  
+	/* The table header sits on page 0, already restored above. */
+	u32 old = 0;
+	if (vp(base, 4, 0x40u, &old)) {
+		*(u32 *)base = FP_ABS_MAGIC_DONE;
+		u32 tmp = 0;
+		vp(base, 4, old, &tmp);
+	}
 }
 
   
@@ -1153,8 +1181,11 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 #define GUARD_MAX_DEPTH 2u
 #endif
 
-typedef long (*tVeh)(void *);
-typedef void *(*tAddVeh)(u32, tVeh);
+// AddVectoredExceptionHandler and the handler are WINAPI (__stdcall) on x86;
+// a cdecl pointer leaves the caller popping the arguments again and skews the
+// stack by 8 bytes, so the stub eventually returns into its own argument area.
+typedef long (__stdcall *tVeh)(void *);
+typedef void *(__stdcall *tAddVeh)(u32, tVeh);
 typedef u32(__stdcall *tTlsAlloc)();
 typedef void *(__stdcall *tTlsGetValue)(u32);
 typedef int(__stdcall *tTlsSetValue)(u32, void *);
@@ -1188,6 +1219,9 @@ typedef struct {
 	void *context;
 } EXC_PTRS;
 
+// The x86 stub runs under WOW64 on 64-bit Windows and the 32-bit VEH receives
+// the 32-bit CONTEXT (ContextFlags 0x1007F), so the x86 offsets are valid
+// there; the x64 stub only runs in native x64 processes.
 #if IS64
 #define CTX_EFLAGS 0x44
 #define CTX_IP 0xF8
@@ -1727,46 +1761,18 @@ extern "C" void *memcpy(void *dst, const void *src, size_t n)
 
 static u64 get_image_base()
 {
-	 
-	 
-	 
-	 
-	u8 *here = (u8 *)((u64)&get_image_base & ~0xFFFULL);
-	for (u32 i = 0; i < 0x10000; i++, here -= 0x1000) {
-		if (here[0] != 'M' || here[1] != 'Z')
-			continue;
-		u32 nt = *(u32 *)(here + 0x3c);
-		if (nt >= 0x1000 || here[nt] != 'P' || here[nt + 1] != 'E' ||
-		    here[nt + 2] != 0 || here[nt + 3] != 0)
-			continue;
-		u32 soi = *(u32 *)(here + nt + 24 + 56);
-		if ((u64)here + soi > (u64)&get_image_base)
-			return (u64)here;
-	}
-	return (u64)&get_image_base & ~0xFFFFULL;
+	// PEB->ImageBaseAddress: the loader knows the real base, so this neither
+	// faults on unmapped gaps nor misses images larger than 256MB.
+	u8 *peb = (u8 *)__readgsqword(0x60);
+	return *(u64 *)(peb + 0x10);
 }
 
 #else
 
- 
- 
- 
 __declspec(noinline) static u8 *get_image_base()
 {
-	u8 *seed = (u8 *)_ReturnAddress();
-	u8 *here = (u8 *)((u32)seed & ~0xFFFu);
-	for (u32 i = 0; i < 0x10000; i++, here -= 0x1000) {
-		if (here[0] != 'M' || here[1] != 'Z')
-			continue;
-		u32 nt = *(u32 *)(here + 0x3c);
-		if (nt >= 0x1000 || here[nt] != 'P' || here[nt + 1] != 'E' ||
-		    here[nt + 2] != 0 || here[nt + 3] != 0)
-			continue;
-		u32 soi = *(u32 *)(here + nt + 24 + 56);
-		if ((u32)here + soi > (u32)seed)
-			return here;
-	}
-	return (u8 *)((u32)seed & ~0xFFFFu);
+	u8 *peb = (u8 *)__readfsdword(0x30);
+	return *(u8 **)(peb + 0x08);
 }
 
  
@@ -1783,7 +1789,8 @@ __declspec(noinline) static u8 *self_anchor()
  
  
 static u8 *find_slots_in_section(u8 *image, u32 nt, u16 section_count,
-                                u32 size_of_image, u8 *anchor)
+                                u32 size_of_image, u8 *anchor,
+                                tVirtualProtect vp)
 {
 	u16 optional_size = *(u16 *)(image + nt + 20);
 	u8 *section = image + nt + 24 + optional_size;
@@ -1797,6 +1804,10 @@ static u8 *find_slots_in_section(u8 *image, u32 nt, u16 section_count,
 		if (vaddr + end > size_of_image)
 			end = size_of_image - vaddr;
 		u8 *base = image + vaddr;
+		/* The absolute-fixup pass must run before anything below reads a
+		 * relocated address (slots_decode/slot_key do). */
+		if (vp)
+			patch_abs_relocs(base, end, vp);
 		for (u32 off = STUB_MAGIC_SLOT; off + 16 <= end; off++) {
 			u32 w = *(u32 *)(base + off);
 			if ((w ^ FP_STUB_MAGIC_KEY) != FP_STUB_MAGIC)
@@ -1987,9 +1998,15 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	u32 nt = *(u32 *)(image + 0x3c);
 	u16 section_count = *(u16 *)(image + nt + 6);
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
+	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
+	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
+	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
+	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
+	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
+	tVirtualProtect vp = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
 #if !IS64
 	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
-	                                 self_anchor());
+	                                 self_anchor(), vp);
 	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
 #endif
 	if (!stub)
@@ -2003,14 +2020,9 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	u32 seed_key = (u32)sk[0] | ((u32)sk[1] << 8) | ((u32)sk[2] << 16) |
 	               ((u32)sk[3] << 24);
 
-	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
-	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
-	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
-	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
-	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
-	tVirtualProtect vp = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
-
 	u32 idx_rva = slot_get(slots, STUB_TLS_INDEX_SLOT);
+	if (idx_rva >= size_of_image || size_of_image - idx_rva < 4)
+		idx_rva = 0;
 	u32 saved_index = idx_rva ? *(u32 *)(image + idx_rva) : 0;
 
 #if IS64
@@ -2069,11 +2081,22 @@ extern "C" __declspec(noreturn) void stub_entry()
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
 #else
 	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
+#endif
+	 
+	 
+	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
+	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
+	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
+	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
+	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
+	tVirtualProtect virtual_protect = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
+
+#if !IS64
 	 
 	 
 	 
 	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
-	                                 self_anchor());
+	                                 self_anchor(), virtual_protect);
 	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
 #endif
 	SLOT_SET dec;
@@ -2092,15 +2115,6 @@ extern "C" __declspec(noreturn) void stub_entry()
 	u32 entry_rva = slots ? slot_get(slots, STUB_ENTRY_OFFSET) : 0;
 	if (entry_rva == 0)
 		entry_rva = *(u32 *)(image + nt + 24 + 16);
-
-	 
-	 
-	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
-	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
-	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
-	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
-	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
-	tVirtualProtect virtual_protect = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
 
 	 
 	 
