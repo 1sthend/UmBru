@@ -112,7 +112,7 @@ extern "C" int integrity_check(NXIC_CTX *ctx)
 	int mismatches = 0;
 	for (u32 i = 0; i < h->count; i++) {
 		u32 rva = rec[i].rva;
-		u32 size = rec[i].size & NXIC_SIZE_MASK;
+		u32 size = rec[i].size;
 		 
 		if (rva >= size_of_image || size > size_of_image - rva) {
 			mismatches++;

@@ -27,14 +27,6 @@ typedef struct {
 #define NXIC_HEADER_SIZE 44
 #define NXIC_RECORD_SIZE 40
 
-/* High bit of NXIC_RECORD.size: the expected hash is not baked into the
- * table.  integrity_arm() snapshots the region as it is at arm time (the
- * IAT has just been resolved by the stub) and integrity_check() compares
- * against that snapshot.  Region sizes are far below the flag. */
-#define NXIC_REC_DYNAMIC 0x80000000u
-#define NXIC_SIZE_MASK 0x7FFFFFFFu
-#define NXIC_MAX_DYNAMIC 8
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,7 +38,6 @@ u32 integrity_tag(const u8 *data, u32 size, const u8 key[32], u8 out[32]);
 typedef struct {
 	const u8 *table;
 	u32 table_size;
-	u32 dynamic[NXIC_MAX_DYNAMIC]; /* snapshots of NXIC_REC_DYNAMIC records */
 } NXIC_CTX;
 
   

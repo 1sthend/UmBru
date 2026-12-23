@@ -98,7 +98,13 @@ static u32 hash_wide(const wchar *w)
 	return h;
 }
 
-#if defined(_M_X64)
+#if defined(_M_X64) || defined(_M_AMD64)
+#define IS64 1
+#else
+#define IS64 0
+#endif
+
+#if IS64
 #define PEB_PTR() ((u8 *)__readgsqword(0x60))
 #else
 #define PEB_PTR() ((u8 *)__readfsdword(0x30))
@@ -107,19 +113,36 @@ static u32 hash_wide(const wchar *w)
 static void *find_loaded_module_hash(u32 want)
 {
 	u8 *peb = PEB_PTR();
+#if IS64
 	u8 *ldr = *(u8 **)(peb + 0x18);
 	u8 *head = ldr + 0x10;
+#else
+	u8 *ldr = *(u8 **)(peb + 0x0C);
+	u8 *head = ldr + 0x0C;
+#endif
 	u8 *cur = *(u8 **)head;
 	while (cur && cur != head) {
+#if IS64
 		u8 *base = *(u8 **)(cur + 0x30);
 		u16 len = *(u16 *)(cur + 0x58);
 		wchar *buf = *(wchar **)(cur + 0x60);
+#else
+		u8 *base = *(u8 **)(cur + 0x18);
+		u16 len = *(u16 *)(cur + 0x2C);
+		wchar *buf = *(wchar **)(cur + 0x30);
+#endif
 		if (base && len >= 2 && buf && hash_wide_n(buf, len / 2) == want)
 			return base;
 		cur = *(u8 **)cur;
 	}
 	return 0;
 }
+
+#if IS64
+#define EXPORT_DIR_OFF 0x88
+#else
+#define EXPORT_DIR_OFF 0x78
+#endif
 
 static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth);
 static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth);
@@ -159,10 +182,10 @@ static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int de
 		return 0;
 	u8 *m = (u8 *)module;
 	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + 0x88);
+	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
 	if (!exp_rva)
 		return 0;
-	u32 exp_size = *(u32 *)(m + nt + 0x8c);
+	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
 	u8 *exp = m + exp_rva;
 	u32 nnames = *(u32 *)(exp + 0x18);
 	u32 names = *(u32 *)(exp + 0x20);
@@ -186,10 +209,10 @@ static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int 
 		return 0;
 	u8 *m = (u8 *)module;
 	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + 0x88);
+	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
 	if (!exp_rva)
 		return 0;
-	u32 exp_size = *(u32 *)(m + nt + 0x8c);
+	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
 	u8 *exp = m + exp_rva;
 	u32 nfuncs = *(u32 *)(exp + 0x14);
 	u32 base = *(u32 *)(exp + 0x10);

@@ -476,14 +476,25 @@ static void check_eat(AH_CTX *ctx, int mi, AH_SIGNALS *s)
 	}
 }
 
-static void check_iat(AH_CTX *ctx, AH_SIGNALS *s)
+/* Full export walk over every loaded image - the expensive half of the
+ * IAT/EAT family, kept out of the startup path. */
+static void check_eat_all(AH_CTX *ctx, AH_SIGNALS *s)
+{
+	for (int mi = 0; mi < ctx->nmods; mi++) {
+		AH_MODULE *mo = &ctx->mods[mi];
+		if (!mo->base || !pe64(mo->base))
+			continue;
+		check_eat(ctx, mi, s);
+	}
+}
+
+static void check_iat(AH_CTX *ctx, AH_SIGNALS *s, bool deep)
 {
 	for (int mi = 0; mi < ctx->nmods; mi++) {
 		AH_MODULE *mo = &ctx->mods[mi];
 		u8 *m = mo->base;
 		if (!m || !pe64(m))
 			continue;
-		check_eat(ctx, mi, s);
 		u32 soi = pe_size_of_image(m);
 		u32 imp_rva = pe_dir_rva(m, 1);
 		u32 imp_size = pe_dir_size(m, 1);
@@ -569,7 +580,11 @@ static void check_iat(AH_CTX *ctx, AH_SIGNALS *s)
 					}
 					u8 *owner = 0;
 					void *expected = 0;
-					if (oi >= 0) {
+					/* Resolving the owning export for every
+					 * thunk is the costly half; the shallow
+					 * pass only checks that the slot points
+					 * into some loaded image. */
+					if (deep && oi >= 0) {
 						AH_EXPORTS e;
 						if (exports_init(ctx->mods[oi].base,
 						                 &e) == 1) {
@@ -898,32 +913,94 @@ static bool map_ntdll_fresh(AH_CTX *ctx, int nt_idx, AH_FRESH *out)
 	return true;
 }
 
-static void check_ntdll(AH_CTX *ctx, AH_SIGNALS *s)
+static int ntdll_index(AH_CTX *ctx, AH_SIGNALS *s)
 {
 	int nt_idx = -1;
 	int nt_count = 0;
-	u32 nt_hash = H_NTDLL;
 	for (int i = 0; i < ctx->nmods; i++) {
 		AH_MODULE *mo = &ctx->mods[i];
 		if (mo->base && mo->base_buf && mo->base_len >= 2 &&
-		    hash_wide_n(mo->base_buf, mo->base_len / 2) == nt_hash) {
+		    hash_wide_n(mo->base_buf, mo->base_len / 2) == H_NTDLL) {
 			if (nt_idx < 0)
 				nt_idx = i;
 			nt_count++;
 		}
 	}
-	if (nt_idx < 0)
-		return;
-	if (nt_count > 1) {
+	if (nt_idx >= 0 && nt_count > 1) {
 		 
 		s->notes |= AH_NOTE_MULTI_NTDLL;
-		return;
+		return -1;
 	}
+	return nt_idx;
+}
+
+/* Cheap half: syscall-stub/SSN sanity on the live ntdll only. */
+static void check_ntdll(AH_CTX *ctx, AH_SIGNALS *s)
+{
+	int nt_idx = ntdll_index(ctx, s);
+	if (nt_idx < 0)
+		return;
+	AH_EXPORTS e;
+	if (exports_init(ctx->mods[nt_idx].base, &e) != 1)
+		return;
+	for (u32 i = 0; i < e.nnames; i++) {
+		u32 nrva = *(const u32 *)(e.m + e.names + 4 * i);
+		const char *nm = image_cstr(e.m, nrva, 512);
+		if (!nm || nm[0] != 'N' || nm[1] != 't')
+			continue;
+		u32 oi = *(const u16 *)(e.m + e.ords + 2 * i);
+		if (oi >= e.nfuncs)
+			continue;
+		u32 rva = *(const u32 *)(e.m + e.funcs + 4 * oi);
+		if (!rva || rva >= e.soi)
+			continue;
+		if (rva >= e.exp_rva && rva < e.exp_rva + e.exp_size)
+			continue;  
+		u32 avail = e.soi - rva;
+		if (avail > 48)
+			avail = 48;
+		AH_STUB live;
+		live.ssn = 0;
+		live.len = 0;
+		bool lv = parse_syscall_stub(e.m + rva, avail, &live);
+		if (lv && live.ssn > 0x2000)
+			s->ssn_mismatch++;
+		if (is_watch(hash_ascii(nm)) && !lv) {
+			u8 b0 = e.m[rva];
+			if (b0 == 0xE9 || b0 == 0xEB || b0 == 0x68 ||
+			    (b0 == 0xFF && avail > 1 && e.m[rva + 1] == 0x25))
+				s->ssn_mismatch++;
+		}
+	}
+}
+
+static u32 prologue_diff(const u8 *live, const u8 *fresh, u32 n)
+{
+	for (u32 k = 0; k < n; k++) {
+		if (live[k] != fresh[k])
+			return 1;
+	}
+	return 0;
+}
+
+/* Expensive half: map a fresh ntdll from disk and compare every Nt stub
+ * (SSN) plus the watched prologues against the live image. */
+static void check_ntdll_fresh(AH_CTX *ctx, AH_SIGNALS *s)
+{
+	int nt_idx = ntdll_index(ctx, s);
+	if (nt_idx < 0)
+		return;
 	AH_EXPORTS e;
 	if (exports_init(ctx->mods[nt_idx].base, &e) != 1)
 		return;
 	AH_FRESH fresh;
+#ifdef UMBRA_PROFILE
+	u64 t_map = __rdtsc();
+#endif
 	bool have_fresh = map_ntdll_fresh(ctx, nt_idx, &fresh);
+#ifdef UMBRA_PROFILE
+	s->prof_fresh += __rdtsc() - t_map;
+#endif
 	if (have_fresh)
 		s->notes |= AH_NOTE_FRESH_NTDLL;
 
@@ -976,12 +1053,14 @@ static void check_ntdll(AH_CTX *ctx, AH_SIGNALS *s)
 				u32 n = 32;
 				if (n > avail)
 					n = avail;
-				for (u32 k = 0; k < n; k++) {
-					if (e.m[rva + k] != fp[k]) {
-						s->prologue_diff++;
-						break;
-					}
-				}
+#ifdef UMBRA_PROFILE
+				u64 t_pr = __rdtsc();
+#endif
+				if (prologue_diff(e.m + rva, fp, n))
+					s->prologue_diff++;
+#ifdef UMBRA_PROFILE
+				s->prof_fresh += __rdtsc() - t_pr;
+#endif
 			}
 		} else if (!have_fresh) {
 			if (lv && live.ssn > 0x2000)
@@ -1066,7 +1145,7 @@ typedef uptr(__stdcall *tVirtualQuery)(const void *, AH_MBI *, uptr);
 
 #define MEM_IMAGE 0x1000000u
 
-static void check_modules(AH_CTX *ctx, AH_SIGNALS *s)
+static tVirtualQuery resolve_vq(AH_CTX *ctx, AH_SIGNALS *s)
 {
 	tVirtualQuery vq = 0;
 	int ki = find_module(ctx->mods, ctx->nmods, H_KERNEL32);
@@ -1078,7 +1157,13 @@ static void check_modules(AH_CTX *ctx, AH_SIGNALS *s)
 	}
 	if (!vq)
 		s->notes |= AH_NOTE_NO_VIRTUALQUERY;
+	return vq;
+}
 
+/* Cheap half: bounds and image identity of the modules the loader lists. */
+static void check_module_bounds(AH_CTX *ctx, AH_SIGNALS *s)
+{
+	tVirtualQuery vq = resolve_vq(ctx, s);
 	for (int i = 0; i < ctx->nmods; i++) {
 		AH_MODULE *mo = &ctx->mods[i];
 		s->modules_checked++;
@@ -1116,7 +1201,13 @@ static void check_modules(AH_CTX *ctx, AH_SIGNALS *s)
 		if (bad)
 			s->private_module++;
 	}
+}
 
+/* Expensive half: walk the whole user address space looking for image
+ * mappings that the loader does not know about. */
+static void check_module_space(AH_CTX *ctx, AH_SIGNALS *s)
+{
+	tVirtualQuery vq = resolve_vq(ctx, s);
 	if (!vq)
 		return;
 	 
@@ -1172,32 +1263,97 @@ static u32 scan_impl(AH_SIGNALS *s, u32 mask)
 	AH_CTX ctx;
 	ctx.mods = mods;
 	ctx.nmods = n;
-	if (mask & 1)
-		check_iat(&ctx, s);
-	if (mask & 2)
+#ifdef UMBRA_PROFILE
+	u64 t0;
+#endif
+	if (mask & AH_MASK_IAT) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_iat(&ctx, s, false);
+#ifdef UMBRA_PROFILE
+		s->prof_iat += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_IAT_DEEP) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_iat(&ctx, s, true);
+#ifdef UMBRA_PROFILE
+		s->prof_iat_deep += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_EAT) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_eat_all(&ctx, s);
+#ifdef UMBRA_PROFILE
+		s->prof_eat += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_SSN) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
 		check_ntdll(&ctx, s);
-	if (mask & 4)
-		check_modules(&ctx, s);
+#ifdef UMBRA_PROFILE
+		s->prof_ssn += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_FRESH) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_ntdll_fresh(&ctx, s);
+#ifdef UMBRA_PROFILE
+		s->prof_fresh += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_MODULES) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_module_bounds(&ctx, s);
+#ifdef UMBRA_PROFILE
+		s->prof_modules += __rdtsc() - t0;
+#endif
+	}
+	if (mask & AH_MASK_SPACE) {
+#ifdef UMBRA_PROFILE
+		t0 = __rdtsc();
+#endif
+		check_module_space(&ctx, s);
+#ifdef UMBRA_PROFILE
+		s->prof_space += __rdtsc() - t0;
+#endif
+	}
 	s->score = compute_score(s);
 	return s->score;
 }
 
 extern "C" ah_u32 ah_check_iat(AH_SIGNALS *signals)
 {
-	return scan_impl(signals, 1);
+	return scan_impl(signals, AH_MASK_IAT_DEEP | AH_MASK_EAT);
 }
 
 extern "C" ah_u32 ah_check_ntdll(AH_SIGNALS *signals)
 {
-	return scan_impl(signals, 2);
+	return scan_impl(signals, AH_MASK_SSN | AH_MASK_FRESH);
 }
 
 extern "C" ah_u32 ah_check_modules(AH_SIGNALS *signals)
 {
-	return scan_impl(signals, 4);
+	return scan_impl(signals, AH_MASK_MODULES | AH_MASK_SPACE);
 }
 
 extern "C" ah_u32 anti_hook_scan(AH_SIGNALS *signals)
 {
-	return scan_impl(signals, 7);
+	return scan_impl(signals, AH_MASK_ALL);
+}
+
+extern "C" ah_u32 anti_hook_scan_mask(AH_SIGNALS *signals, ah_u32 mask)
+{
+	return scan_impl(signals, mask);
 }

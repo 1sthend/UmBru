@@ -179,6 +179,12 @@ static u32 key_derive32(const u8 key[32], const char *label, u32 label_len)
 	       ((u32)mac[3] << 24);
 }
 
+static u32 key_seed32(const u8 key[32])
+{
+	return (u32)key[0] | ((u32)key[1] << 8) | ((u32)key[2] << 16) |
+	       ((u32)key[3] << 24);
+}
+
   
 #define SLOT_BLOCK_START 0x3F8
 #define SLOT_BLOCK_END 0x440
@@ -303,17 +309,23 @@ static void *find_export_any_loaded(u32 want, tLoadLibraryA load)
 }
 
  
+static u32 copy_component(char *dst, const char *src, u32 max)
+{
+	u32 n = 0;
+	while (src[n] && src[n] != '.' && n < max) {
+		dst[n] = src[n];
+		n++;
+	}
+	dst[n] = 0;
+	return n;
+}
+
 static void *resolve_forwarder(const char *fwd, tLoadLibraryA load, int depth)
 {
 	if (!fwd || depth >= 8)
 		return 0;
 	char dll[64];
-	u32 n = 0;
-	while (fwd[n] && fwd[n] != '.' && n < 63) {
-		dll[n] = fwd[n];
-		n++;
-	}
-	dll[n] = 0;
+	u32 n = copy_component(dll, fwd, 63);
 	const char *fn = fwd + n;
 	if (*fn == '.')
 		fn++;
@@ -393,14 +405,37 @@ static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int 
  
  
  
+static void *resolve_name(void *module, tLoadLibraryA load, const char *name)
+{
+	return find_export_hash(module, hash_name(name), load, 0);
+}
+
+static void *kernel32_module()
+{
+	char name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
+	return find_loaded_module_hash(hash_name(name));
+}
+
+static tLoadLibraryA load_library_a(void *kernel32)
+{
+	char name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
+	return kernel32
+	    ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(name), 0, 0)
+	    : 0;
+}
+
+static tVirtualProtect virtual_protect_fn(void *kernel32, tLoadLibraryA load)
+{
+	char name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
+	return kernel32
+	    ? (tVirtualProtect)find_export_hash(kernel32, hash_name(name), load, 0)
+	    : 0;
+}
+
 extern "C" void *as_find_export(void *module, u32 name_hash)
 {
-	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
-	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
-	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
-	tLoadLibraryA load = kernel32
-	    ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0)
-	    : 0;
+	void *kernel32 = kernel32_module();
+	tLoadLibraryA load = load_library_a(kernel32);
 	return find_export_hash(module, name_hash, load, 0);
 }
 
@@ -544,16 +579,22 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
  
 
  
+static void put_u32le(u8 *out, u32 v)
+{
+	out[0] = (u8)v;
+	out[1] = (u8)(v >> 8);
+	out[2] = (u8)(v >> 16);
+	out[3] = (u8)(v >> 24);
+}
+
 static void leaf_key(const u8 key[32], u32 type, u32 name, u32 lang,
                      u32 nonce, u8 out[32])
 {
 	u8 msg[16];
-	for (u32 i = 0; i < 4; i++) {
-		msg[i] = (u8)(type >> (8 * i));
-		msg[4 + i] = (u8)(name >> (8 * i));
-		msg[8 + i] = (u8)(lang >> (8 * i));
-		msg[12 + i] = (u8)(nonce >> (8 * i));
-	}
+	put_u32le(msg, type);
+	put_u32le(msg + 4, name);
+	put_u32le(msg + 8, lang);
+	put_u32le(msg + 12, nonce);
 	ucrypto::hmac_sha256(key, 32, msg, 16, out);
 }
 
@@ -677,6 +718,10 @@ static void decrypt_resources(u8 *image, u32 nt, u32 table_rva, u32 size_of_imag
  
  
 
+#ifdef UMBRA_PROFILE
+typedef void(__stdcall *tOutputDebugStringA)(const char *);
+#endif
+
 typedef struct {
 	NXIC_CTX nxic;
 	void *kernel32;
@@ -684,6 +729,9 @@ typedef struct {
 	u8 *image;
 	u32 size_of_image;
 	SLOT_SET *slots;
+#ifdef UMBRA_PROFILE
+	tOutputDebugStringA prof_out;
+#endif
 } EXT_CTX;
 
 #define EXT_CHK_ANTIDEBUG 0
@@ -694,12 +742,10 @@ typedef struct {
 
  
 #ifdef UMBRA_PROFILE
-typedef void(__stdcall *tOutputDebugStringA)(const char *);
-static tOutputDebugStringA g_prof_out;
-
-static void prof_emit(const char *tag, u64 cycles)
+static __declspec(noinline) void prof_emit(tOutputDebugStringA out,
+                                          const char *tag, u64 cycles)
 {
-	if (!g_prof_out)
+	if (!out)
 		return;
 	char line[80];
 	u32 n = 0;
@@ -718,14 +764,14 @@ static void prof_emit(const char *tag, u64 cycles)
 	while (m)
 		line[n++] = tmp[--m];
 	line[n] = 0;
-	g_prof_out(line);
+	out(line);
 }
 
-static void prof_init(void *kernel32, tLoadLibraryA load)
+static tOutputDebugStringA prof_init(void *kernel32, tLoadLibraryA load)
 {
 	char ods_name[19] = { 'O','u','t','p','u','t','D','e','b','u','g',
 	                      'S','t','r','i','n','g','A',0 };
-	g_prof_out = (tOutputDebugStringA)find_export_hash(
+	return (tOutputDebugStringA)find_export_hash(
 	    kernel32, hash_name(ods_name), load, 0);
 }
 
@@ -773,9 +819,20 @@ static __declspec(noinline) void run_check(u32 id, EXT_CTX *e, de_signal *out)
 	} else if (id == EXT_CHK_ANTIHOOK) {
 		AH_SIGNALS s;
 		zero_bytes(&s, sizeof(s));
-		anti_hook_scan(&s);
+		/* Startup only runs the cheap stages; the deep ones are
+		 * rescheduled on the checkpoint thread. */
+		anti_hook_scan_mask(&s, AH_MASK_FAST);
 		out->family = DE_FAM_ANTI_HOOK;
 		out->weight = (u8)(s.score > 255 ? 255 : s.score);
+#ifdef UMBRA_PROFILE
+		prof_emit(e->prof_out, "ah_iat", s.prof_iat);
+		prof_emit(e->prof_out, "ah_iat_deep", s.prof_iat_deep);
+		prof_emit(e->prof_out, "ah_eat", s.prof_eat);
+		prof_emit(e->prof_out, "ah_ssn", s.prof_ssn);
+		prof_emit(e->prof_out, "ah_fresh", s.prof_fresh);
+		prof_emit(e->prof_out, "ah_modules", s.prof_modules);
+		prof_emit(e->prof_out, "ah_space", s.prof_space);
+#endif
 	} else if (id == EXT_CHK_INTEGRITY) {
 		int mismatches = integrity_check(&e->nxic);
 		out->family = DE_FAM_INTEGRITY;
@@ -827,7 +884,8 @@ static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
 #endif
 		run_check(sched.items[i].source, e, &sigs[count]);
 #ifdef UMBRA_PROFILE
-		prof_emit(check_tag(sched.items[i].source), __rdtsc() - prof_t0);
+		prof_emit(e->prof_out, check_tag(sched.items[i].source),
+		          __rdtsc() - prof_t0);
 #endif
 		count++;
 	}
@@ -941,6 +999,18 @@ typedef void(__stdcall *tExitFn)(u32);
 typedef u32(__stdcall *tGetTid)(void);
 typedef void *(__stdcall *tVirtualAlloc)(void *, size_t, u32, u32);
 
+static tExitFn exit_process_fn(void *kernel32, tLoadLibraryA load)
+{
+	char name[12] = { 'E','x','i','t','P','r','o','c','e','s','s',0 };
+	return (tExitFn)resolve_name(kernel32, load, name);
+}
+
+static tVirtualAlloc virtual_alloc_fn(void *kernel32, tLoadLibraryA load)
+{
+	char name[13] = { 'V','i','r','t','u','a','l','A','l','l','o','c',0 };
+	return (tVirtualAlloc)resolve_name(kernel32, load, name);
+}
+
 #define CP_INTERVAL 3000
 #define CP_DELAY 1200
 
@@ -953,6 +1023,7 @@ typedef struct {
 	tSleepFn sleep;
 	tExitFn exit_fn;
 	u32 interval;
+	u32 tick;
 	u8 log_only;
 } CP_STATE;
 
@@ -968,10 +1039,15 @@ checkpoint_thread(void *param)
 	de_config dcfg;
 	de_default_config(&dcfg);
 	dcfg.log_only = cp->log_only;
+	/* This loop is the enforcement site: a hard signal (debugger, image
+	 * mismatch) must be able to refuse after the hysteresis, otherwise the
+	 * response would stay at DEGRADE forever.  Weak signals still need the
+	 * score/family thresholds, so a single one cannot terminate. */
+	dcfg.hard_floor = DE_RESP_TERMINATE;
 	de_engine eng;
 	de_init(&eng, &dcfg);
 	for (;;) {
-		de_signal sig[2];
+		de_signal sig[4];
 		u32 n = 0;
 		int mismatches = integrity_check(&cp->nxic);
 #ifdef CP_TEST_EXIT
@@ -991,6 +1067,33 @@ checkpoint_thread(void *param)
 		sig[n].weight = (u8)(score > 255 ? 255 : score);
 		if (score >= AD_THRESHOLD)
 			sig[n].flags = DE_SIG_HARD;
+		n++;
+		/* Deferred anti-VM probe: the startup layer skips it. */
+		ANTI_VM_RESULT vm;
+		zero_bytes(&vm, sizeof(vm));
+		anti_vm_u32 vm_score = anti_vm_score(&vm);
+		zero_bytes(&sig[n], sizeof(sig[n]));
+		sig[n].family = DE_FAM_ANTI_VM;
+		sig[n].weight = (u8)(vm_score > 255 ? 255 : vm_score);
+		if (vm.hard)
+			sig[n].flags = DE_SIG_HARD;
+		n++;
+		/* Deep anti-hook families rotate over ticks so one checkpoint
+		 * never pays for all of them: IAT/EAT, fresh ntdll, address
+		 * space.  Each family is revisited every third checkpoint. */
+		u32 ah_mask;
+		switch (cp->tick % 3u) {
+		case 0: ah_mask = AH_MASK_IAT_DEEP | AH_MASK_EAT; break;
+		case 1: ah_mask = AH_MASK_FRESH; break;
+		default: ah_mask = AH_MASK_SPACE; break;
+		}
+		cp->tick++;
+		AH_SIGNALS ahs;
+		zero_bytes(&ahs, sizeof(ahs));
+		anti_hook_scan_mask(&ahs, ah_mask);
+		zero_bytes(&sig[n], sizeof(sig[n]));
+		sig[n].family = DE_FAM_ANTI_HOOK;
+		sig[n].weight = (u8)(ahs.score > 255 ? 255 : ahs.score);
 		n++;
 		de_sample_result r = de_step(&eng, sig, n);
 		if (!cp->log_only && r.applied >= DE_RESP_TERMINATE && cp->exit_fn)
@@ -1046,7 +1149,7 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 	}
 
 #ifdef UMBRA_PROFILE
-	prof_init(kernel32, load);
+	ext.prof_out = prof_init(kernel32, load);
 	u64 prof_start = __rdtsc();
 #endif
 	run_extended_layer(&ext);
@@ -1061,8 +1164,8 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 #endif
 	u32 region = region_check();
 #ifdef UMBRA_PROFILE
-	prof_emit("region_check", __rdtsc() - prof_r0);
-	prof_emit("extended_total", __rdtsc() - prof_start);
+	prof_emit(ext.prof_out, "region_check", __rdtsc() - prof_r0);
+	prof_emit(ext.prof_out, "extended_total", __rdtsc() - prof_start);
 #endif
 #ifdef REGION_TEST_FORCE_NOT_KOREA
 	region = REGION_REC_VALID;
@@ -1075,20 +1178,16 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 	 
 	char ct_name[14] = { 'C','r','e','a','t','e','T','h','r','e','a','d',0 };
 	char sl_name[6] = { 'S','l','e','e','p',0 };
-	char ex_name[12] = { 'E','x','i','t','P','r','o','c','e','s','s',0 };
 	char gt_name[19] = { 'G','e','t','C','u','r','r','e','n','t','T','h','r',
 	                     'e','a','d','I','d',0 };
 	tCreateThread create_thread =
-	    (tCreateThread)find_export_hash(kernel32, hash_name(ct_name), load, 0);
+	    (tCreateThread)resolve_name(kernel32, load, ct_name);
 	tSleepFn sleep_fn =
-	    (tSleepFn)find_export_hash(kernel32, hash_name(sl_name), load, 0);
-	tExitFn exit_fn =
-	    (tExitFn)find_export_hash(kernel32, hash_name(ex_name), load, 0);
+	    (tSleepFn)resolve_name(kernel32, load, sl_name);
+	tExitFn exit_fn = exit_process_fn(kernel32, load);
 	tGetTid get_tid =
-	    (tGetTid)find_export_hash(kernel32, hash_name(gt_name), load, 0);
-	char va_name[13] = { 'V','i','r','t','u','a','l','A','l','l','o','c',0 };
-	tVirtualAlloc va =
-	    (tVirtualAlloc)find_export_hash(kernel32, hash_name(va_name), load, 0);
+	    (tGetTid)resolve_name(kernel32, load, gt_name);
+	tVirtualAlloc va = virtual_alloc_fn(kernel32, load);
 	CP_STATE *cp = va ? (CP_STATE *)va(0, sizeof(CP_STATE), 0x3000, 0x04) : 0;
 	if (cp) {
 		zero_bytes(cp, sizeof(*cp));
@@ -1101,8 +1200,10 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 		cp->nxic = ext.nxic;
 	}
 #if IS64
-	 
-	 
+	/* The checkpoint thread is x64-only.  On x86 the stub does not create
+	 * it, so the deferred re-checks (anti-VM and the ntdll/SSN pass of
+	 * anti-hook) are excluded there; the entry scan still runs the IAT
+	 * check and anti-debug on both architectures. */
 	if (create_thread && get_tid && cp)
 		create_thread(0, 0, checkpoint_thread, cp, 0, 0);
 #endif
@@ -1363,6 +1464,61 @@ static void guard_restore_frame(GUARD_CTX *g, u32 depth, size_t stack)
 	}
 }
 
+static int guard_contains(GUARD_CTX *g, u32 pi, size_t ip)
+{
+	u8 *page = g->base + ((size_t)pi << 12);
+	return ip >= (size_t)page && ip < (size_t)page + 0x1000;
+}
+
+static u32 guard_page_index(GUARD_CTX *g, size_t addr, u8 **page)
+{
+	*page = (u8 *)(addr & ~(size_t)0xFFF);
+	u32 pi = (u32)((*page - g->base) >> 12);
+	return pi < g->page_count ? pi : ~0u;
+}
+
+static long guard_trap(GUARD_CTX *g, u8 *ctx, u32 pi, u32 depth,
+                       size_t stack)
+{
+	*(u32 *)(ctx + CTX_EFLAGS) |= 0x100u;
+	guard_set_tls(g, TLS_PHASE_TRAP, pi, depth, stack);
+	return -1;
+}
+
+static long guard_vp_fail(GUARD_CTX *g, u32 pi, u32 depth, size_t stack)
+{
+	gp_abort_decrypt(&g->page[pi]);
+	gp_leave(&g->page[pi]);
+	guard_restore_frame(g, depth, stack);
+	return 0;
+}
+
+static int guard_begin_fault(GUARD_CTX *g, size_t tls, u32 pi,
+                             u32 *depth_out, size_t *stack_out)
+{
+	u32 phase = guard_phase(tls);
+	int nested = phase == TLS_PHASE_HANDLER || phase == TLS_PHASE_TRAP;
+	u32 depth = guard_depth(tls);
+	if (nested && depth >= GUARD_MAX_DEPTH)
+		return -2;
+	size_t stack = tls & TLS_STACK_BITS;
+	if (nested) {
+		stack = guard_push(stack, depth, guard_page_of(tls));
+		depth++;
+	}
+	guard_enter_page(g, tls, pi);
+	guard_set_tls(g, TLS_PHASE_HANDLER, pi, depth, stack);
+	_InterlockedIncrement(&g->fault_seq);
+	int claim = gp_claim_decrypt(&g->page[pi], guard_yield);
+	if (claim < 0) {
+		gp_leave(&g->page[pi]);
+		guard_restore_frame(g, depth, stack);
+	}
+	*depth_out = depth;
+	*stack_out = stack;
+	return claim;
+}
+
 static long __stdcall guard_veh(void *param)
 {
 	EXC_PTRS *p = (EXC_PTRS *)param;
@@ -1392,13 +1548,6 @@ static long __stdcall guard_veh(void *param)
 	}
 
 	if (r->code == EXC_GUARD_PAGE) {
-		 
-		 
-		 
-		int nested = phase == TLS_PHASE_HANDLER || phase == TLS_PHASE_TRAP;
-		u32 depth = guard_depth(tls);
-		if (nested && depth >= GUARD_MAX_DEPTH)
-			return 0;
 		size_t addr = (size_t)r->info[1];
 		if (addr < (size_t)g->base || addr >= (size_t)g->base + g->size) {
 			if ((size_t)r->address < (size_t)g->base ||
@@ -1406,42 +1555,22 @@ static long __stdcall guard_veh(void *param)
 				return 0;  
 			addr = (size_t)r->address;
 		}
-		u8 *page = (u8 *)(addr & ~(size_t)0xFFF);
-		u32 pi = (u32)((page - g->base) >> 12);
-		if (pi >= g->page_count)
+		u8 *page;
+		u32 pi = guard_page_index(g, addr, &page);
+		if (pi == ~0u)
 			return 0;  
-		size_t stack = tls & TLS_STACK_BITS;
-		if (nested) {
-			stack = guard_push(stack, depth, guard_page_of(tls));
-			depth++;
-		}
-		guard_enter_page(g, tls, pi);
-		guard_set_tls(g, TLS_PHASE_HANDLER, pi, depth, stack);
-		_InterlockedIncrement(&g->fault_seq);
-		int claim = gp_claim_decrypt(&g->page[pi], guard_yield);
-		if (claim < 0) {
-			 
-			 
-			gp_leave(&g->page[pi]);
-			guard_restore_frame(g, depth, stack);
+		u32 depth;
+		size_t stack;
+		int claim = guard_begin_fault(g, tls, pi, &depth, &stack);
+		if (claim == -2 || claim < 0)
 			return 0;
-		}
 		if (claim == 0) {
 			size_t ip = ctx_ip(ctx);
 			u32 access = (u32)r->info[0];
-			int here = ip >= (size_t)page &&
-			           ip < (size_t)page + 0x1000;
-			 
-			 
-			 
+			int here = guard_contains(g, pi, ip);
 			int exec = access == ACCESS_EXECUTE || addr == ip || here ||
 			           g->page[pi].exec_seen;
 			u32 old = 0;
-			 
-			 
-			 
-			 
-			 
 			if (g->vp(page, 0x1000, PAGE_RW, &old)) {
 				guard_xor_page(g, page);
 				u32 want = gp_want_prot(exec || here);
@@ -1449,128 +1578,77 @@ static long __stdcall guard_veh(void *param)
 				g->vp(page, 0x1000, want, &tmp);
 				gp_publish_decrypted(&g->page[pi], exec || here, 0);
 			} else {
-				gp_abort_decrypt(&g->page[pi]);
-				gp_leave(&g->page[pi]);
-				guard_restore_frame(g, depth, stack);
-				return 0;  
+				return guard_vp_fail(g, pi, depth, stack);
 			}
 		}
-		*(u32 *)(ctx + CTX_EFLAGS) |= 0x100u;  
-		guard_set_tls(g, TLS_PHASE_TRAP, pi, depth, stack);
-		return -1;  
+		return guard_trap(g, ctx, pi, depth, stack);
 	}
 
 	if (r->code == EXC_ACCESS_VIOLATION) {
 		size_t addr = (size_t)r->info[1];
 		if (addr < (size_t)g->base || addr >= (size_t)g->base + g->size)
 			return 0;
-		u8 *page = (u8 *)(addr & ~(size_t)0xFFF);
-		u32 pi = (u32)((page - g->base) >> 12);
-		if (pi >= g->page_count)
+		u8 *page;
+		u32 pi = guard_page_index(g, addr, &page);
+		if (pi == ~0u)
 			return 0;
 		int nested = phase == TLS_PHASE_HANDLER || phase == TLS_PHASE_TRAP;
-		u32 depth = guard_depth(tls);
-		if (nested && depth >= GUARD_MAX_DEPTH)
-			return 0;
 		u32 access = (u32)r->info[0];
 		size_t ip = ctx_ip(ctx);
 		int exec = access == ACCESS_EXECUTE || addr == ip;
+		u32 depth;
+		size_t stack;
+		int claim;
 
-		 
-		 
-		 
-		 
-		 
 		if (exec) {
 			if (phase == TLS_PHASE_HANDLER)
 				return 0;
-			size_t stack = tls & TLS_STACK_BITS;
-			if (nested) {
-				stack = guard_push(stack, depth, guard_page_of(tls));
-				depth++;
-			}
-			guard_enter_page(g, tls, pi);
-			guard_set_tls(g, TLS_PHASE_HANDLER, pi, depth, stack);
-			_InterlockedIncrement(&g->fault_seq);
-			int claim = gp_claim_decrypt(&g->page[pi], guard_yield);
-			if (claim < 0) {
-				gp_leave(&g->page[pi]);
-				guard_restore_frame(g, depth, stack);
+			claim = guard_begin_fault(g, tls, pi, &depth, &stack);
+			if (claim == -2 || claim < 0)
 				return 0;
-			}
 			if (claim == 0) {
 				u32 old = 0;
-				if (!g->vp(page, 0x1000, PAGE_RW, &old)) {
-					gp_abort_decrypt(&g->page[pi]);
-					gp_leave(&g->page[pi]);
-					guard_restore_frame(g, depth, stack);
-					return 0;
-				}
+				if (!g->vp(page, 0x1000, PAGE_RW, &old))
+					return guard_vp_fail(g, pi, depth, stack);
 				guard_xor_page(g, page);
 				u32 tmp = 0;
 				g->vp(page, 0x1000, PAGE_RX, &tmp);
 				gp_publish_decrypted(&g->page[pi], 1, 0);
 			} else {
-				 
-				 
 				g->page[pi].exec_seen = 1;
 				u32 old = 0;
 				g->vp(page, 0x1000, PAGE_RX, &old);
 				g->page[pi].rwx = 0;
 			}
-			*(u32 *)(ctx + CTX_EFLAGS) |= 0x100u;
-			guard_set_tls(g, TLS_PHASE_TRAP, pi, depth, stack);
-			return -1;
+			return guard_trap(g, ctx, pi, depth, stack);
 		}
 
-		 
-		 
-		 
 		if (!nested && phase != TLS_PHASE_IDLE && phase != TLS_PHASE_KEPT)
 			return 0;
 		if (access != ACCESS_WRITE)
 			return 0;
 		if (g->page[pi].state != GP_GUARDED)
 			return 0;
-		 
-		 
 		u8 mbi[64];
 		if (!g->vq || !g->vq(page, mbi, sizeof mbi))
 			return 0;
 		u32 prot = *(u32 *)(mbi + (IS64 ? 0x24 : 0x14));
 		if (!(prot & 0x100u))
 			return 0;
-		size_t stack = tls & TLS_STACK_BITS;
-		if (nested) {
-			stack = guard_push(stack, depth, guard_page_of(tls));
-			depth++;
-		}
-		guard_enter_page(g, tls, pi);
-		guard_set_tls(g, TLS_PHASE_HANDLER, pi, depth, stack);
-		_InterlockedIncrement(&g->fault_seq);
-		int claim = gp_claim_decrypt(&g->page[pi], guard_yield);
-		if (claim < 0) {
-			gp_leave(&g->page[pi]);
-			guard_restore_frame(g, depth, stack);
+		claim = guard_begin_fault(g, tls, pi, &depth, &stack);
+		if (claim == -2 || claim < 0)
 			return 0;
-		}
 		if (claim == 0) {
 			u32 old = 0;
-			if (!g->vp(page, 0x1000, PAGE_RW, &old)) {
-				gp_abort_decrypt(&g->page[pi]);
-				gp_leave(&g->page[pi]);
-				guard_restore_frame(g, depth, stack);
-				return 0;
-			}
+			if (!g->vp(page, 0x1000, PAGE_RW, &old))
+				return guard_vp_fail(g, pi, depth, stack);
 			guard_xor_page(g, page);
 			u32 want = gp_want_prot(0);
 			u32 tmp = 0;
 			g->vp(page, 0x1000, want, &tmp);
 			gp_publish_decrypted(&g->page[pi], 0, 0);
 		}
-		*(u32 *)(ctx + CTX_EFLAGS) |= 0x100u;
-		guard_set_tls(g, TLS_PHASE_TRAP, pi, depth, stack);
-		return -1;
+		return guard_trap(g, ctx, pi, depth, stack);
 	}
 
 	if (r->code == EXC_SINGLE_STEP) {
@@ -1587,8 +1665,7 @@ static long __stdcall guard_veh(void *param)
 		int kept = 0;
 		u32 kept_page = 0;
 		if (cur < g->page_count) {
-			u8 *fp = g->base + ((size_t)cur << 12);
-			if (ip >= (size_t)fp && ip < (size_t)fp + 0x1000) {
+			if (guard_contains(g, cur, ip)) {
 				kept = 1;
 				kept_page = cur;
 			} else {
@@ -1599,8 +1676,7 @@ static long __stdcall guard_veh(void *param)
 			u32 pg = guard_stack_page(tls, d);
 			if (pg >= g->page_count)
 				continue;
-			u8 *fp = g->base + ((size_t)pg << 12);
-			if (!kept && ip >= (size_t)fp && ip < (size_t)fp + 0x1000) {
+			if (!kept && guard_contains(g, pg, ip)) {
 				kept = 1;
 				kept_page = pg;
 				continue;
@@ -1614,7 +1690,7 @@ static long __stdcall guard_veh(void *param)
 			if (g->multi)
 				continue;  
 			u8 *page = g->base + ((size_t)i << 12);
-			if (ip >= (size_t)page && ip < (size_t)page + 0x1000) {
+			if (guard_contains(g, i, ip)) {
 				 
 				 
 				gp_mark_exec(pg);
@@ -1678,20 +1754,19 @@ static __declspec(noinline) void arm_guard(u8 *image, u32 size_of_image,
 	char add_name[29] = { 'A','d','d','V','e','c','t','o','r','e','d','E','x',
 	                      'c','e','p','t','i','o','n','H','a','n','d','l','e','r',0 };
 	char vq_name[13] = { 'V','i','r','t','u','a','l','Q','u','e','r','y',0 };
-	char va_name[13] = { 'V','i','r','t','u','a','l','A','l','l','o','c',0 };
 	char ta_name[9] = { 'T','l','s','A','l','l','o','c',0 };
 	char tg_name[13] = { 'T','l','s','G','e','t','V','a','l','u','e',0 };
 	char ts_name[13] = { 'T','l','s','S','e','t','V','a','l','u','e',0 };
 	char st_name[15] = { 'S','w','i','t','c','h','T','o','T','h','r','e','a','d',0 };
 	char ct_name[19] = { 'G','e','t','C','u','r','r','e','n','t','T','h','r','e','a','d','I','d',0 };
-	tAddVeh add = (tAddVeh)find_export_hash(kernel32, hash_name(add_name), load, 0);
-	tVirtualQuery vq = (tVirtualQuery)find_export_hash(kernel32, hash_name(vq_name), load, 0);
-	tVirtualAlloc va = (tVirtualAlloc)find_export_hash(kernel32, hash_name(va_name), load, 0);
-	tTlsAlloc ta = (tTlsAlloc)find_export_hash(kernel32, hash_name(ta_name), load, 0);
-	tTlsGetValue tg = (tTlsGetValue)find_export_hash(kernel32, hash_name(tg_name), load, 0);
-	tTlsSetValue ts = (tTlsSetValue)find_export_hash(kernel32, hash_name(ts_name), load, 0);
-	tSwitchToThread st = (tSwitchToThread)find_export_hash(kernel32, hash_name(st_name), load, 0);
-	tGetCurrentThreadId gctid = (tGetCurrentThreadId)find_export_hash(kernel32, hash_name(ct_name), load, 0);
+	tAddVeh add = (tAddVeh)resolve_name(kernel32, load, add_name);
+	tVirtualQuery vq = (tVirtualQuery)resolve_name(kernel32, load, vq_name);
+	tVirtualAlloc va = virtual_alloc_fn(kernel32, load);
+	tTlsAlloc ta = (tTlsAlloc)resolve_name(kernel32, load, ta_name);
+	tTlsGetValue tg = (tTlsGetValue)resolve_name(kernel32, load, tg_name);
+	tTlsSetValue ts = (tTlsSetValue)resolve_name(kernel32, load, ts_name);
+	tSwitchToThread st = (tSwitchToThread)resolve_name(kernel32, load, st_name);
+	tGetCurrentThreadId gctid = (tGetCurrentThreadId)resolve_name(kernel32, load, ct_name);
 	if (!add || !vq || !va || !ta || !tg || !ts)
 		return;
 	u32 tls_index = ta();
@@ -1847,11 +1922,9 @@ static void decoy_key(u32 key, u32 rva, u32 size, u8 out[32])
 {
 	static const u8 label[] = "UMBRA-DECOY-v2";
 	u8 msg[12];
-	for (u32 i = 0; i < 4; i++) {
-		msg[i] = (u8)(key >> (8 * i));
-		msg[4 + i] = (u8)(rva >> (8 * i));
-		msg[8 + i] = (u8)(size >> (8 * i));
-	}
+	put_u32le(msg, key);
+	put_u32le(msg + 4, rva);
+	put_u32le(msg + 8, size);
 	ucrypto::Sha256 ctx;
 	ctx.init();
 	ctx.update(label, sizeof(label) - 1);
@@ -1915,11 +1988,7 @@ static bool decrypt_section_lzma(u8 *data, u32 size, u32 rva)
 static __declspec(noinline) void exit_with(void *kernel32, tLoadLibraryA load,
                                            u32 code)
 {
-	char exit_name[12] = { 'E','x','i','t','P','r','o','c','e','s','s',0 };
-	typedef void(__stdcall *tExitProcess)(u32);
-	tExitProcess exit_process = kernel32
-	    ? (tExitProcess)find_export_hash(kernel32, hash_name(exit_name), load, 0)
-	    : 0;
+	tExitFn exit_process = kernel32 ? exit_process_fn(kernel32, load) : 0;
 	if (exit_process)
 		exit_process(code);
 	__fastfail(5);  
@@ -1986,55 +2055,75 @@ static bool first_stage(u8 *image, u32 nt, u16 section_count,
  
  
  
-extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
+static u8 *stub_image(u32 *nt, u16 *section_count, u32 *size_of_image)
 {
 #if IS64
-	u64 base = get_image_base();
-	u8 *image = (u8 *)base;
-	u8 *stub = (u8 *)stub_entry;
+	u8 *image = (u8 *)get_image_base();
 #else
 	u8 *image = get_image_base();
 #endif
-	u32 nt = *(u32 *)(image + 0x3c);
-	u16 section_count = *(u16 *)(image + nt + 6);
-	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
-	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
-	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
-	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
-	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
-	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
-	tVirtualProtect vp = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
-#if !IS64
+	*nt = *(u32 *)(image + 0x3c);
+	*section_count = *(u16 *)(image + *nt + 6);
+	*size_of_image = *(u32 *)(image + *nt + 24 + 56);
+	return image;
+}
+
+static u8 *locate_stub(u8 *image, u32 nt, u16 section_count,
+                       u32 size_of_image, tVirtualProtect vp)
+{
+#if IS64
+	return (u8 *)stub_entry;
+#else
 	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
 	                                 self_anchor(), vp);
-	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
+	return magic ? magic - STUB_MAGIC_SLOT : 0;
 #endif
+}
+
+static u32 stub_config(const u8 *stub, SLOT_SET *slots, u32 *seed)
+{
+	slots_decode(stub, slots);
+	u8 key[32];
+	slot_key(stub, key);
+	*seed = key_seed32(key);
+	return slot_get(slots, STUB_MARKER_SLOT);
+}
+
+static u32 *first_stage_flag(u8 *image, u32 nt, u16 section_count, u8 *stub)
+{
+#if IS64
+	return &g_first_stage_done;
+#else
+	u32 stub_size = 0;
+	u8 *stub_base = stub ? find_self_section(image, nt, section_count, stub,
+	                                        &stub_size) : 0;
+	return stub_base ? (u32 *)(stub_base + 8) : 0;
+#endif
+}
+
+extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
+{
+	u32 nt;
+	u16 section_count;
+	u32 size_of_image;
+	u8 *image = stub_image(&nt, &section_count, &size_of_image);
+	void *kernel32 = kernel32_module();
+	tLoadLibraryA load = load_library_a(kernel32);
+	tVirtualProtect vp = virtual_protect_fn(kernel32, load);
+	u8 *stub = locate_stub(image, nt, section_count, size_of_image, vp);
 	if (!stub)
 		return;
 	SLOT_SET dec;
-	slots_decode(stub, &dec);
+	u32 seed_key;
+	u32 marker = stub_config(stub, &dec, &seed_key);
 	SLOT_SET *slots = &dec;
-	u32 marker = slot_get(slots, STUB_MARKER_SLOT);
-	u8 sk[32];
-	slot_key(stub, sk);
-	u32 seed_key = (u32)sk[0] | ((u32)sk[1] << 8) | ((u32)sk[2] << 16) |
-	               ((u32)sk[3] << 24);
 
 	u32 idx_rva = slot_get(slots, STUB_TLS_INDEX_SLOT);
 	if (idx_rva >= size_of_image || size_of_image - idx_rva < 4)
 		idx_rva = 0;
 	u32 saved_index = idx_rva ? *(u32 *)(image + idx_rva) : 0;
 
-#if IS64
-	u32 *first_done = &g_first_stage_done;
-#else
-	 
-	 
-	u32 stub_size = 0;
-	u8 *stub_base = find_self_section(image, nt, section_count, stub,
-	                                 &stub_size);
-	u32 *first_done = stub_base ? (u32 *)(stub_base + 8) : 0;
-#endif
+	u32 *first_done = first_stage_flag(image, nt, section_count, stub);
 	if (reason == 1   && first_done && !*first_done) {
 		 
 		 
@@ -2065,67 +2154,28 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 
 extern "C" __declspec(noreturn) void stub_entry()
 {
-#if IS64
-	u64 base = get_image_base();
-	u8 *image = (u8 *)base;
-#else
-	u8 *image = get_image_base();
-#endif
-	u32 nt = *(u32 *)(image + 0x3c);
-	u16 section_count = *(u16 *)(image + nt + 6);
-
-	 
-	 
-#if IS64
-	u8 *stub = (u8 *)stub_entry;
-	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
-#else
-	u32 size_of_image = *(u32 *)(image + nt + 24 + 56);
-#endif
-	 
-	 
-	char kernel32_name[13] = { 'k','e','r','n','e','l','3','2','.','d','l','l',0 };
-	char load_name[13] = { 'L','o','a','d','L','i','b','r','a','r','y','A',0 };
-	char vp_name[15] = { 'V','i','r','t','u','a','l','P','r','o','t','e','c','t' };
-	void *kernel32 = find_loaded_module_hash(hash_name(kernel32_name));
-	tLoadLibraryA load = kernel32 ? (tLoadLibraryA)find_export_hash(kernel32, hash_name(load_name), 0, 0) : 0;
-	tVirtualProtect virtual_protect = kernel32 ? (tVirtualProtect)find_export_hash(kernel32, hash_name(vp_name), load, 0) : 0;
-
-#if !IS64
-	 
-	 
-	 
-	u8 *magic = find_slots_in_section(image, nt, section_count, size_of_image,
-	                                 self_anchor(), virtual_protect);
-	u8 *stub = magic ? magic - STUB_MAGIC_SLOT : 0;
-#endif
+	u32 nt;
+	u16 section_count;
+	u32 size_of_image;
+	u8 *image = stub_image(&nt, &section_count, &size_of_image);
+	void *kernel32 = kernel32_module();
+	tLoadLibraryA load = load_library_a(kernel32);
+	tVirtualProtect virtual_protect = virtual_protect_fn(kernel32, load);
+	u8 *stub = locate_stub(image, nt, section_count, size_of_image,
+	                       virtual_protect);
 	SLOT_SET dec;
 	SLOT_SET *slots = 0;
 	u32 marker = 0;
 	u32 seed_key = 0;
 	if (stub) {
-		slots_decode(stub, &dec);
+		marker = stub_config(stub, &dec, &seed_key);
 		slots = &dec;
-		marker = slot_get(slots, STUB_MARKER_SLOT);
-		u8 sk[32];
-		slot_key(stub, sk);
-		seed_key = (u32)sk[0] | ((u32)sk[1] << 8) | ((u32)sk[2] << 16) |
-		           ((u32)sk[3] << 24);
 	}
 	u32 entry_rva = slots ? slot_get(slots, STUB_ENTRY_OFFSET) : 0;
 	if (entry_rva == 0)
 		entry_rva = *(u32 *)(image + nt + 24 + 16);
 
-	 
-	 
-#if IS64
-	u32 *first_done = &g_first_stage_done;
-#else
-	u32 stub_size = 0;
-	u8 *stub_base = stub ? find_self_section(image, nt, section_count,
-	                                        stub, &stub_size) : 0;
-	u32 *first_done = stub_base ? (u32 *)(stub_base + 8) : 0;
-#endif
+	u32 *first_done = first_stage_flag(image, nt, section_count, stub);
 	if (!first_done || !*first_done) {
 		if (!first_stage(image, nt, section_count, size_of_image, slots,
 		                 marker, seed_key, virtual_protect, load))

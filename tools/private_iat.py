@@ -577,7 +577,8 @@ def next_section_va(pe):
     return align(top, pe.sa)
 
 
-def build_payload(pe, imports, slots, seed, stub_blob, stub_entry_off, section_va):
+def build_payload(pe, imports, slots, seed, stub_blob, stub_entry_off,
+                  section_va, stub_tls_off=0):
     
     stub = bytearray(stub_blob)
     off = align(len(stub), 8)
@@ -616,7 +617,8 @@ def build_payload(pe, imports, slots, seed, stub_blob, stub_entry_off, section_v
     struct.pack_into("<4sHHIIIIII", payload, header_off, PIAT_MAGIC,
                      PIAT_VERSION, 0, len(imports), seed,
                      section_va + name_idx_off, section_va + slots_off,
-                     section_va + stub_entry_off, 0)
+                     section_va + stub_entry_off,
+                     section_va + stub_tls_off if stub_tls_off else 0)
 
     mask = pe.ptr_mask()
     for i, imp in enumerate(imports):
@@ -672,7 +674,8 @@ def protect_bytes(src, stub_blob, stub_entry_off, stub_tls_off, seed,
 
     section_va = next_section_va(pe)
     payload, table_rva, records = build_payload(
-        pe, imports, slots, seed, stub_blob, stub_entry_off, section_va)
+        pe, imports, slots, seed, stub_blob, stub_entry_off, section_va,
+        stub_tls_off)
     cfg_targets = {section_va + stub_entry_off}
     if stub_tls_off:
         cfg_targets.add(section_va + stub_tls_off)

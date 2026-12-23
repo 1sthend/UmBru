@@ -18,10 +18,13 @@ struct Options {
     unsigned stub_entry = 0;
     bool have_stub_tls_entry = false;
     unsigned stub_tls_entry = 0;
+    bool have_stub_config = false;
+    unsigned stub_config = 0;
     std::string cfg_policy = "remap";
     bool allow_tls = false;
     bool integrity = false;
     bool korean_gate = false;
+    bool log_only = false;
     int fake_sections = 0;
     bool guard = false;
     bool keep_crt = false;

@@ -61,6 +61,7 @@ umbra.exe input.exe output.exe [options]
 | `--allow-tls` | 允许 TLS 回调链 |
 | `--integrity` | 构建 NXIC 完整性表 |
 | `--korean-gate` | 在韩国以外拒绝运行（区域门） |
+| `--log-only` | 动态检查仅记录日志（默认：强制执行） |
 | `--fake-sections N` | 添加 N 个伪区段 |
 | `--guard` | 在诱饵区段设置 `PAGE_GUARD` + VEH |
 | `--keep-crt` / `--scrub-delay` | 保留 CRT 导入描述符 / 清理延迟加载描述符 |
@@ -96,7 +97,7 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 4. `post` - `umbra_post.py`：LZMA 重编码、守卫槽设置、NXIC 完整性表、
    伪区段。
 
-存根运行时配置写入存根槽区域：位 0 = 强制决策引擎，位 1 = 在韩国以外拒绝 (`--korean-gate`)。
+存根运行时配置写入存根槽区域：位 0 = 强制执行决策引擎（默认，可用 `--log-only` 关闭），位 1 = 在韩国以外拒绝 (`--korean-gate`)。
 
 ## 投放器
 

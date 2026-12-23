@@ -62,6 +62,7 @@ umbra.exe input.exe output.exe [options]
 | `--allow-tls` | TLS コールバックチェーンを許可 |
 | `--integrity` | NXIC 整合性テーブルを構築 |
 | `--korean-gate` | 韓国以外での実行を拒否 (リージョンゲート) |
+| `--log-only` | 動的チェックをログのみに維持 (既定: 強制) |
 | `--fake-sections N` | 偽セクションを N 個追加 |
 | `--guard` | デコイセクションに `PAGE_GUARD` + VEH を設定 |
 | `--keep-crt` / `--scrub-delay` | CRT インポート記述子を保持 / delay-load 記述子を整理 |
@@ -98,7 +99,7 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 4. `post` - `umbra_post.py`: LZMA 再エンコード、ガードスロット設定、NXIC
    整合性テーブル、偽セクション。
 
-スタブの実行時設定はスタブスロット領域に書き込まれます: ビット 0 = 決定エンジンを強制、ビット 1 = 韓国以外を拒否 (`--korean-gate`)。
+スタブの実行時設定はスタブスロット領域に書き込まれます: ビット 0 = 決定エンジンを強制 (既定、`--log-only` で解除)、ビット 1 = 韓国以外を拒否 (`--korean-gate`)。
 
 ## ドロッパー
 

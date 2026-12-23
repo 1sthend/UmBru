@@ -71,10 +71,12 @@ const char *kHelp =
     "  --stub PATH             stub blob (default build\\stub\\<arch>\\stub.bin)\n"
     "  --stub-entry HEX        entry offset inside the stub blob\n"
     "  --stub-tls-entry HEX    TLS entry offset inside the stub blob\n"
+    "  --stub-config HEX       stub config bits (bit0 = enforce, bit1 = region gate)\n"
     "  --cfg-policy POLICY     guard CFG policy: remap, preserve, strict (default remap)\n"
     "  --allow-tls             allow TLS callback chaining\n"
     "  --integrity             build an NXIC integrity table\n"
     "  --korean-gate           refuse to run outside Korea (region gate)\n"
+    "  --log-only              keep dynamic checks log-only (default: enforce)\n"
     "  --fake-sections N       add N fake sections\n"
     "  --guard                 arm PAGE_GUARD + VEH on a decoy section\n"
     "  --keep-crt              keep CRT import descriptors\n"
@@ -147,6 +149,15 @@ ParseResult parse_options(int argc, char **argv, Options &options,
             }
             options.have_stub_tls_entry = true;
             options.allow_tls = true;
+        } else if (arg == "--stub-config") {
+            std::string value;
+            if (!take_value(argc, argv, i, "--stub-config", value, error))
+                return ParseResult::Error;
+            if (!parse_unsigned(value, 16, options.stub_config)) {
+                error = "invalid --stub-config value: " + value;
+                return ParseResult::Error;
+            }
+            options.have_stub_config = true;
         } else if (arg == "--cfg-policy") {
             if (!take_value(argc, argv, i, "--cfg-policy", options.cfg_policy,
                             error))
@@ -163,6 +174,8 @@ ParseResult parse_options(int argc, char **argv, Options &options,
             options.integrity = true;
         } else if (arg == "--korean-gate") {
             options.korean_gate = true;
+        } else if (arg == "--log-only") {
+            options.log_only = true;
         } else if (arg == "--fake-sections") {
             std::string value;
             if (!take_value(argc, argv, i, "--fake-sections", value, error))
@@ -225,6 +238,8 @@ std::string describe_options(const Options &options)
         out << "integrity ";
     if (options.korean_gate)
         out << "korean-gate ";
+    if (options.log_only)
+        out << "log-only ";
     if (options.guard)
         out << "guard ";
     if (options.keep_crt)
@@ -233,6 +248,9 @@ std::string describe_options(const Options &options)
         out << "scrub-delay ";
     if (options.allow_tls)
         out << "allow-tls ";
+    if (options.have_stub_config)
+        out << "stub-config=0x" << std::hex << options.stub_config << std::dec
+            << " ";
     out << "decoys=" << options.decoys << " cfg=" << options.cfg_policy;
     if (options.fake_sections)
         out << " fake-sections=" << options.fake_sections;

@@ -62,11 +62,15 @@ def parse_args(argv):
     ap.add_argument("--stub", default=None)
     ap.add_argument("--stub-entry", default=None)
     ap.add_argument("--stub-tls-entry", default=None)
+    ap.add_argument("--stub-config", default=None,
+                    help="stub config bits (bit0 = enforce, bit1 = region gate)")
     ap.add_argument("--cfg-policy", default="remap",
                     choices=("remap", "preserve", "strict"))
     ap.add_argument("--allow-tls", action="store_true")
     ap.add_argument("--integrity", action="store_true")
     ap.add_argument("--korean-gate", action="store_true")
+    ap.add_argument("--log-only", action="store_true",
+                    help="keep dynamic checks log-only (default: enforce)")
     ap.add_argument("--fake-sections", type=int, default=0)
     ap.add_argument("--guard", action="store_true")
     ap.add_argument("--keep-crt", action="store_true")
@@ -173,8 +177,13 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, key):
         argv.append("--keep-crt")
     if args.scrub_delay:
         argv.append("--scrub-delay")
-    # bit 0 = enforce the decision engine, bit 1 = region gate
-    config = 1 | (2 if args.korean_gate else 0)
+    # bit 0 = enforce the decision engine (default; --log-only clears it),
+    # bit 1 = region gate.  An explicit --stub-config is the base value.
+    config = int(args.stub_config, 0) if args.stub_config else 1
+    if args.korean_gate:
+        config |= 2
+    if args.log_only:
+        config &= ~1
     argv += ["--stub-config", hex(config)]
     stages.append(stage("inflate", argv, "inject stub and decoy sections"))
     current = packed
@@ -219,8 +228,10 @@ def summary(args, arch, stub, stub_entry, key, stages):
             "cfg_policy": args.cfg_policy,
             "allow_tls": args.allow_tls,
             "stub_tls_entry": args.stub_tls_entry,
+            "stub_config": args.stub_config,
             "integrity": args.integrity,
             "korean_gate": args.korean_gate,
+            "log_only": args.log_only,
             "fake_sections": args.fake_sections,
             "guard": args.guard,
             "keep_crt": args.keep_crt,

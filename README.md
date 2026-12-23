@@ -61,6 +61,7 @@ umbra.exe input.exe output.exe [options]
 | `--allow-tls` | TLS 콜백 체이닝 허용 |
 | `--integrity` | NXIC 무결성 테이블 생성 |
 | `--korean-gate` | 한국 밖에서 실행 거부 (지역 게이트) |
+| `--log-only` | 동적 검사를 로그 전용으로 유지 (기본값: 강제) |
 | `--fake-sections N` | 가짜 섹션 N개 추가 |
 | `--guard` | 디코이 섹션에 `PAGE_GUARD` + VEH 설정 |
 | `--keep-crt` / `--scrub-delay` | CRT import 유지 / delay-load 서술자 정리 |
@@ -96,8 +97,7 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 4. `post` - `umbra_post.py`: LZMA 재인코딩, 가드 슬롯 설정, NXIC 무결성
    테이블, 가짜 섹션.
 
-스텁 런타임 설정은 스텁 슬롯 영역에 기록됩니다: 비트 0 = 결정 엔진 강제,
-비트 1 = 한국 밖 거부(`--korean-gate`).
+스텁 런타임 설정은 스텁 슬롯 영역에 기록됩니다: 비트 0 = 결정 엔진 강제 (기본값, `--log-only`로 해제), 비트 1 = 한국 밖 거부(`--korean-gate`).
 
 ## 드로퍼
 

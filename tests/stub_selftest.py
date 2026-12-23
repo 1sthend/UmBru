@@ -72,8 +72,11 @@ def compile_all(env):
          "/Fe:gate_test.exe"])
     run(["/EHsc", "/I" + STUB, os.path.join(FIXTURES, "clr_test.cpp"),
          "/Fe:clr_test.exe"])
+    run(["/EHsc", "/I" + STUB, os.path.join(FIXTURES, "decision_test.cpp"),
+         "/Fe:decision_test.exe"])
     return {name: os.path.join(WORK, name + ".exe")
-            for name in ("hello", "bare64", "gate_test", "clr_test")}
+            for name in ("hello", "bare64", "gate_test", "clr_test",
+                         "decision_test")}
 
 
 def compile_dotnet():
@@ -137,7 +140,7 @@ def main():
     else:
         record("hello .NET light", "csc.exe present", "skipped", False)
 
-    for harness in ("gate_test", "clr_test"):
+    for harness in ("gate_test", "clr_test", "decision_test"):
         code, out = run_exe(bins[harness])
         for line in out.splitlines():
             if line.startswith(("PASS ", "FAIL ")):

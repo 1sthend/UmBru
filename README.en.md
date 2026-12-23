@@ -62,6 +62,7 @@ umbra.exe input.exe output.exe [options]
 | `--allow-tls` | allow TLS callback chaining |
 | `--integrity` | build an NXIC integrity table |
 | `--korean-gate` | refuse to run outside Korea (region gate) |
+| `--log-only` | keep dynamic checks log-only (default: enforce) |
 | `--fake-sections N` | add N fake sections |
 | `--guard` | arm `PAGE_GUARD` + VEH on a decoy section |
 | `--keep-crt` / `--scrub-delay` | keep CRT import descriptors / scrub delay-load descriptors |
@@ -97,7 +98,7 @@ Stages:
 4. `post` - `umbra_post.py`: LZMA re-encoding, guard slot arming, NXIC
    integrity table, fake sections.
 
-Stub runtime configuration is written into the stub slot area: bit 0 = enforce the decision engine, bit 1 = refuse outside Korea (`--korean-gate`).
+Stub runtime configuration is written into the stub slot area: bit 0 = enforce the decision engine (default; clear with `--log-only`), bit 1 = refuse outside Korea (`--korean-gate`).
 
 ## Dropper
 

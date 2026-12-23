@@ -81,12 +81,18 @@ std::vector<std::string> build_pipeline_args(const Options &options,
         args.push_back("--stub-tls-entry");
         args.push_back(hex_value(options.stub_tls_entry));
     }
+    if (options.have_stub_config) {
+        args.push_back("--stub-config");
+        args.push_back(hex_value(options.stub_config));
+    }
     if (options.allow_tls)
         args.push_back("--allow-tls");
     if (options.integrity)
         args.push_back("--integrity");
     if (options.korean_gate)
         args.push_back("--korean-gate");
+    if (options.log_only)
+        args.push_back("--log-only");
     if (options.fake_sections) {
         args.push_back("--fake-sections");
         args.push_back(std::to_string(options.fake_sections));
