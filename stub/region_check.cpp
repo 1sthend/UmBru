@@ -602,7 +602,7 @@ extern "C" unsigned region_check()
 		}
 	}
 	if (hit) {
-		total += 4;
+		total += 5;
 		user_hits++;
 	}
 
@@ -629,7 +629,7 @@ extern "C" unsigned region_check()
 			hit = 1;
 	}
 	if (hit) {
-		total += 3;
+		total += 4;
 		user_hits++;
 	}
 
@@ -692,7 +692,7 @@ extern "C" unsigned region_check()
 		hit = lang_is_korean(h & 0xFFFF) || lang_is_korean((h >> 16) & 0xFFFF);
 	}
 	if (hit) {
-		total += 2;
+		total += 3;
 		user_hits++;
 	}
 

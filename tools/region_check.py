@@ -20,7 +20,7 @@ IS_WINDOWS = os.name == "nt"
 
 
 THRESHOLD = 15
-MAX_SCORE = 41
+MAX_SCORE = 44
 
 
 HANGUL_RANGES = (
@@ -395,12 +395,12 @@ class Signal:
 
 
 SIGNALS = (
-    Signal("keyboard", "Korean keyboard layout (0x412)", 4, "user", probe_keyboard),
+    Signal("keyboard", "Korean keyboard layout (0x412)", 5, "user", probe_keyboard),
     Signal("ui_language", "user UI language ko-KR", 3, "user", probe_ui_language),
-    Signal("user_locale", "user locale name ko-*", 3, "user", probe_user_locale),
+    Signal("user_locale", "user locale name ko-*", 4, "user", probe_user_locale),
     Signal("geo", "user geo country Korea", 2, "user", probe_geo),
     Signal("ime", "Korean IME installed (Preload/Substitutes)", 2, "user", probe_ime),
-    Signal("ime_active", "active input layout is Korean", 2, "user", probe_ime_active),
+    Signal("ime_active", "active input layout is Korean", 3, "user", probe_ime_active),
     Signal("profile_paths", "Hangul in profile paths", 1, "user", probe_profile_paths),
     Signal("korean_files", "5+ Korean-named files in user folders", 1, "user", probe_korean_files),
     Signal("timezone", "Korea Standard Time", 4, "machine", probe_timezone),

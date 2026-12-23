@@ -405,7 +405,7 @@ signals.
 | 23 | Korea |
 
 The Korea decision is `effective >= REGION_THRESHOLD` (15); the maximum score
-is 41. Evidence includes registry locale/timezone values, the install
+is 44. Evidence includes registry locale/timezone values, the install
 language, and user-interaction signals. The stub refuses to continue only
 when config bit 1 is set, the record is valid, and Korea is not set.
 

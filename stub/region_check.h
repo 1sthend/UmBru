@@ -18,7 +18,7 @@
 #define REGION_CHECK_H
 
 #define REGION_THRESHOLD 15
-#define REGION_MAX_SCORE 41
+#define REGION_MAX_SCORE 44
 
 #define REGION_REC_RAW(v) ((v) & 0xFFu)
 #define REGION_REC_EFFECTIVE(v) (((v) >> 8) & 0xFFu)
