@@ -205,6 +205,25 @@ python tests\oep_dump_test.py
 
 `stub_selftest.py`는 픽스처를 light/medium/max 프로파일로 보호해 실행하고, anti-VM·anti-debug/CLR·결정 엔진 하네스를 컴파일합니다. `oep_dump_test.py`는 `--guard` 유무에 따라 OEP에서 덤프했을 때 디코이 평문이 남는지, 가드 페이지가 모두 `PAGE_GUARD` 상태인지 확인합니다. 세부 내용은 `docs\STUB_DESIGN.md`에 있습니다.
 
+## GUI
+
+`gui\umbra_gui.pro`는 `build\umbra.exe`를 감싸는 Qt Widgets 프런트엔드를 빌드한다:
+
+```
+cd gui
+qmake umbra_gui.pro
+nmake
+build\umbra_gui.exe
+```
+
+모든 CLI 옵션을 컨트롤로 사용할 수 있다(플래그, 디코이/가짜 섹션 수, 시드, 스텁 경로, CFG 정책, 추가 인자). 로그 뷰가 CLI의 stdout/stderr를 캡처하고 Run/Cancel로 작업을 제어한다. CLI 패스스루는 그대로 유지된다:
+
+```
+build\umbra_gui.exe --cli hello.exe hello_p.exe --decoys 4 --seed 1234ABCD
+```
+
+창과 실행 파일 아이콘은 `gui\umbra.ico`이며 `python gui\make_icon.py`로 생성한다(Pillow 필요).
+
 ## 사용법
 
 ```

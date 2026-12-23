@@ -20,6 +20,15 @@ bench/DotNet/
 bench/out/
 bench/*.zip
 
+# Qt GUI build outputs
+gui/Makefile
+gui/Makefile.*
+gui/.qmake.stash
+gui/moc_*.cpp
+gui/qrc_*.cpp
+gui/umbra.res
+gui/build.log
+
 # editor / OS noise
 .vs/
 *.user

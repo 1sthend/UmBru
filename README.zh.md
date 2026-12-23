@@ -205,6 +205,25 @@ python tests\oep_dump_test.py
 
 `stub_selftest.py` 以 light/medium/max 配置保护并运行测试夹具，同时编译反虚拟机、反调试/CLR、决策引擎测试程序。`oep_dump_test.py` 在有/无 `--guard` 时于 OEP 转储，检查诱饵明文是否残留、所有守卫页是否处于 `PAGE_GUARD` 状态。细节见 `docs\STUB_DESIGN.md`。
 
+## GUI
+
+`gui\umbra_gui.pro` 构建围绕 `build\umbra.exe` 的 Qt Widgets 前端:
+
+```
+cd gui
+qmake umbra_gui.pro
+nmake
+build\umbra_gui.exe
+```
+
+所有 CLI 选项都作为控件提供(标志、诱饵/伪节区数量、种子、桩路径、CFG 策略、额外参数)。日志视图捕获 CLI 的 stdout/stderr,Run/Cancel 控制任务。CLI 透传保持不变:
+
+```
+build\umbra_gui.exe --cli hello.exe hello_p.exe --decoys 4 --seed 1234ABCD
+```
+
+窗口和可执行文件图标为 `gui\umbra.ico`,由 `python gui\make_icon.py` 生成(需要 Pillow)。
+
 ## 用法
 
 ```

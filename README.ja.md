@@ -205,6 +205,25 @@ python tests\oep_dump_test.py
 
 `stub_selftest.py` はフィクスチャを light/medium/max プロファイルで保護・実行し、anti-VM、anti-debug/CLR、決定エンジンのハーネスをコンパイルします。`oep_dump_test.py` は `--guard` の有無で OEP でダンプし、デコイ平文が残るか、ガードページがすべて `PAGE_GUARD` 状態かを確認します。詳細は `docs\STUB_DESIGN.md` にあります。
 
+## GUI
+
+`gui\umbra_gui.pro` は `build\umbra.exe` を包む Qt Widgets フロントエンドをビルドする:
+
+```
+cd gui
+qmake umbra_gui.pro
+nmake
+build\umbra_gui.exe
+```
+
+すべての CLI オプションをコントロールとして使える(フラグ、デコイ/偽セクション数、シード、スタブパス、CFG ポリシー、追加引数)。ログビューは CLI の stdout/stderr を取り込み、Run/Cancel でジョブを制御する。CLI パススルーはそのまま使える:
+
+```
+build\umbra_gui.exe --cli hello.exe hello_p.exe --decoys 4 --seed 1234ABCD
+```
+
+ウィンドウと実行ファイルのアイコンは `gui\umbra.ico` で、`python gui\make_icon.py` により生成する(Pillow が必要)。
+
 ## 使い方
 
 ```
