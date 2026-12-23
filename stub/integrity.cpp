@@ -8,7 +8,7 @@
 #define IS64 0
 #endif
 
-typedef char nxic_header_must_be_44[(sizeof(NXIC_HEADER) == NXIC_HEADER_SIZE) ? 1 : -1];
+typedef char nxic_header_must_be_76[(sizeof(NXIC_HEADER) == NXIC_HEADER_SIZE) ? 1 : -1];
 typedef char nxic_record_must_be_40[(sizeof(NXIC_RECORD) == NXIC_RECORD_SIZE) ? 1 : -1];
 
 u32 integrity_tag(const u8 *data, u32 size, const u8 key[32], u8 out[32])
@@ -47,6 +47,28 @@ static int magic_eq(const char a[4], const u8 b[4])
 	return diff == 0;
 }
 
+/* Header self-hash: HMAC(key, "NXIC-HDR" || magic || version || reserved ||
+ * count).  Editing the version, count or key without re-deriving this tag is
+ * detected, and a zeroed header never matches. */
+static void header_tag(const NXIC_HEADER *h, u8 out[32])
+{
+	static const char label[8] = { 'N', 'X', 'I', 'C', '-', 'H', 'D', 'R' };
+	u8 msg[8 + 4 + 2 + 2 + 4];
+	for (u32 i = 0; i < 8; i++)
+		msg[i] = (u8)label[i];
+	for (u32 i = 0; i < 4; i++)
+		msg[8 + i] = (u8)h->magic[i];
+	msg[12] = (u8)h->version;
+	msg[13] = (u8)(h->version >> 8);
+	msg[14] = (u8)h->reserved;
+	msg[15] = (u8)(h->reserved >> 8);
+	msg[16] = (u8)h->count;
+	msg[17] = (u8)(h->count >> 8);
+	msg[18] = (u8)(h->count >> 16);
+	msg[19] = (u8)(h->count >> 24);
+	ucrypto::hmac_sha256(h->key, 32, msg, sizeof(msg), out);
+}
+
 static int table_valid(const u8 *table, u32 table_size)
 {
 	if (!table || table_size < NXIC_HEADER_SIZE)
@@ -59,6 +81,10 @@ static int table_valid(const u8 *table, u32 table_size)
 	if (h->version != NXIC_VERSION || h->reserved != 0)
 		return 0;
 	if (h->count > (table_size - NXIC_HEADER_SIZE) / NXIC_RECORD_SIZE)
+		return 0;
+	u8 tag[32];
+	header_tag(h, tag);
+	if (!ucrypto::tag_equal(tag, h->tag))
 		return 0;
 	return 1;
 }
@@ -78,29 +104,31 @@ static u8 *current_image(u32 *size_out)
 	return image;
 }
 
-extern "C" void integrity_arm(NXIC_CTX *ctx, const u8 *table, u32 table_size)
+extern "C" int integrity_arm(NXIC_CTX *ctx, const u8 *table, u32 table_size)
 {
 	if (!ctx)
-		return;
+		return 0;
 	ctx->table = 0;
 	ctx->table_size = 0;
 	if (!table_valid(table, table_size))
-		return;
-	const NXIC_HEADER *h = (const NXIC_HEADER *)table;
-	const NXIC_RECORD *rec =
-	    (const NXIC_RECORD *)(table + NXIC_HEADER_SIZE);
+		return 0;
 	u32 size_of_image = 0;
 	u8 *image = current_image(&size_of_image);
 	if (!image)
-		return;
+		return 0;
 	ctx->table = table;
 	ctx->table_size = table_size;
+	return 1;
 }
 
 extern "C" int integrity_check(NXIC_CTX *ctx)
 {
-	if (!ctx || !table_valid(ctx->table, ctx->table_size))
+	if (!ctx)
 		return -1;
+	/* No table in a build that does not carry NXIC is not a signal; a
+	 * missing or invalid table in a build that does is. */
+	if (!table_valid(ctx->table, ctx->table_size))
+		return ctx->required ? -1 : 0;
 
 	u32 size_of_image = 0;
 	u8 *image = current_image(&size_of_image);

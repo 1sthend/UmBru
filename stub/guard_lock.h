@@ -42,6 +42,7 @@ typedef struct {
 	volatile long shared;     
 	volatile long exec_seen;  
 	volatile long rwx;        
+	volatile long linger;     
 } GUARD_PAGE;
 
  
@@ -124,6 +125,7 @@ static __inline void gp_publish_decrypted(GUARD_PAGE *p, int exec, int rwx)
 	if (exec)
 		p->exec_seen = 1;
 	p->rwx = rwx ? 1 : 0;
+	p->linger = 0;
 	p->state = GP_READY;
 }
 
@@ -158,6 +160,7 @@ static __inline int gp_claim_rearm(GUARD_PAGE *p)
 static __inline void gp_finish_rearm(GUARD_PAGE *p)
 {
 	p->faults = 0;
+	p->linger = 0;
 	p->state = GP_GUARDED;
 }
 

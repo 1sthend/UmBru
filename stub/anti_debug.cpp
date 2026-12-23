@@ -88,6 +88,7 @@ typedef HANDLE(WINAPI *tOpenProcess)(DWORD, BOOL, DWORD);
 typedef BOOL(WINAPI *tDuplicateHandle)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
 typedef HANDLE(WINAPI *tGetCurrentProcess)(void);
 typedef DWORD(WINAPI *tGetCurrentProcessId)(void);
+typedef DWORD(WINAPI *tGetCurrentThreadId)(void);
 typedef DWORD(WINAPI *tGetProcessId)(HANDLE);
 typedef DWORD(WINAPI *tGetProcessIdOfThread)(HANDLE);
 typedef BOOL(WINAPI *tCloseHandle)(HANDLE);
@@ -554,87 +555,175 @@ static int check_handle_rights(tNtQuerySystemInformation query_system,
                                tGetProcessId get_pid,
                                tGetProcessIdOfThread get_tid,
                                tCloseHandle close_handle,
-                               tVirtualAlloc alloc, tVirtualFree free_mem)
+                               tVirtualAlloc alloc, tVirtualFree free_mem,
+                               tOpenThread open_thread,
+                               tGetCurrentThreadId current_tid,
+                               AD_SCRATCH *scratch)
 {
 	if (!query_system || !open_process || !duplicate || !current_process ||
 	    !current_pid || !get_pid || !get_tid || !close_handle || !alloc ||
 	    !free_mem)
 		return 0;
 
-	u32 need = 0;
-	if (query_system(SYSTEM_EXTENDED_HANDLE_INFORMATION, 0, 0, &need) >= 0 ||
-	    need < sizeof(AD_HANDLE_INFO))
-		return 0;
-	need += AD_HANDLE_SLACK;
-	u8 *buf = (u8 *)alloc(0, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-	if (!buf)
-		return 0;
-	NTSTATUS st = query_system(SYSTEM_EXTENDED_HANDLE_INFORMATION, buf, need,
-	                           &need);
-	if (st < 0) {
-		free_mem(buf, 0, MEM_RELEASE);
-		return 0;
-	}
-
-	AD_HANDLE_INFO *info = (AD_HANDLE_INFO *)buf;
-	u64 count = info->NumberOfHandles;
-	u64 room = ((u64)need - AD_HANDLE_HDR) / sizeof(AD_HANDLE_ENTRY);
-	if (count > room)
-		count = room;
-
 	DWORD me = current_pid();
 	HANDLE me_proc = current_process();
-	AD_SRC_CACHE cache[AD_SRC_CACHE_MAX];
-	int cache_n = 0;
-	int strong = 0, weak = 0;
-	for (u64 i = 0; i < count && !strong; i++) {
-		AD_HANDLE_ENTRY *e = &info->Handles[i];
-		if ((DWORD)e->UniqueProcessId == me)
-			continue;
-		u32 ga = e->GrantedAccess;
-		 
-		 
-		if (!(ga & 0x083Au))
-			continue;
-		HANDLE src = cached_open(cache, &cache_n, open_process,
-		                         (DWORD)e->UniqueProcessId);
-		if (!src)
-			continue;
-		HANDLE dup = 0;
-		if (!duplicate(src, (HANDLE)e->HandleValue, me_proc, &dup, 0, FALSE,
-		               DUPLICATE_SAME_ACCESS))
-			continue;
-		DWORD target = get_pid(dup);
-		if (target == me) {  
-			if (ga & (0x0020u | 0x0008u | 0x0002u | 0x0800u))
-				strong = 1;  
-			else if (ga & 0x0010u)
-				weak = 1;  
-		} else if (get_tid(dup) == me) {  
-			if (ga & (0x0010u | 0x0002u | 0x0200u))
-				strong = 1;  
-			else
-				weak = 1;
-		}
-		close_handle(dup);
+	/* Probe handles: their entries in the table below reveal the object
+	 * type indexes of Process and Thread, so the main loop can skip every
+	 * other object type before paying for DuplicateHandle. */
+	HANDLE probe_proc = open_process(PROCESS_DUP_HANDLE, FALSE, me);
+	HANDLE probe_thread = 0;
+	if (open_thread && current_tid)
+		probe_thread = open_thread(THREAD_QUERY_INFORMATION, FALSE,
+		                           current_tid());
+
+	u8 *buf = 0;
+	u32 need = 0;
+	int from_cache = 0;
+	int have_table = 0;
+	if (scratch && scratch->buf && scratch->cap >= sizeof(AD_HANDLE_INFO)) {
+		buf = (u8 *)scratch->buf;
+		need = scratch->cap;
+		from_cache = 1;
 	}
-	for (int i = 0; i < cache_n; i++)
-		if (cache[i].handle)
-			close_handle(cache[i].handle);
-	free_mem(buf, 0, MEM_RELEASE);
-	return strong ? AD_W_HANDLE : (weak ? AD_W_HANDLE_READ : 0);
+	for (;;) {
+		if (!from_cache) {
+			need = 0;
+			if (query_system(SYSTEM_EXTENDED_HANDLE_INFORMATION, 0, 0,
+			                 &need) >= 0 ||
+			    need < sizeof(AD_HANDLE_INFO))
+				break;
+			need += AD_HANDLE_SLACK;
+			buf = (u8 *)alloc(0, need, MEM_COMMIT | MEM_RESERVE,
+			                  PAGE_READWRITE);
+			if (!buf)
+				break;
+			if (scratch) {
+				scratch->buf = buf;
+				scratch->cap = need;
+			}
+		}
+		if (query_system(SYSTEM_EXTENDED_HANDLE_INFORMATION, buf, need,
+		                 &need) >= 0) {
+			have_table = 1;
+			break;
+		}
+		/* The cached block was too small (or the query failed): drop it
+		 * and size once more. */
+		free_mem(buf, 0, MEM_RELEASE);
+		buf = 0;
+		if (scratch) {
+			scratch->buf = 0;
+			scratch->cap = 0;
+		}
+		from_cache = 0;
+		if (!scratch)
+			break;
+	}
+
+	int result = 0;
+	if (have_table) {
+		AD_HANDLE_INFO *info = (AD_HANDLE_INFO *)buf;
+		u64 count = info->NumberOfHandles;
+		u64 room = ((u64)need - AD_HANDLE_HDR) / sizeof(AD_HANDLE_ENTRY);
+		if (count > room)
+			count = room;
+
+		u32 proc_type = 0, thread_type = 0;
+		if (scratch && scratch->types_known) {
+			proc_type = scratch->process_type;
+			thread_type = scratch->thread_type;
+		} else {
+			for (u64 i = 0; i < count; i++) {
+				AD_HANDLE_ENTRY *e = &info->Handles[i];
+				if ((DWORD)e->UniqueProcessId != me)
+					continue;
+				if (probe_proc && (HANDLE)e->HandleValue == probe_proc)
+					proc_type = e->ObjectTypeIndex;
+				if (probe_thread &&
+				    (HANDLE)e->HandleValue == probe_thread)
+					thread_type = e->ObjectTypeIndex;
+			}
+			if (scratch && proc_type && thread_type) {
+				scratch->process_type = proc_type;
+				scratch->thread_type = thread_type;
+				scratch->types_known = 1;
+			}
+		}
+		int type_filter = proc_type && thread_type;
+
+		AD_SRC_CACHE cache[AD_SRC_CACHE_MAX];
+		int cache_n = 0;
+		int strong = 0, weak = 0;
+		for (u64 i = 0; i < count && !strong; i++) {
+			AD_HANDLE_ENTRY *e = &info->Handles[i];
+			if ((DWORD)e->UniqueProcessId == me)
+				continue;
+			if (type_filter && e->ObjectTypeIndex != proc_type &&
+			    e->ObjectTypeIndex != thread_type)
+				continue;
+			u32 ga = e->GrantedAccess;
+			 
+			 
+			if (!(ga & 0x083Au))
+				continue;
+			HANDLE src = cached_open(cache, &cache_n, open_process,
+			                         (DWORD)e->UniqueProcessId);
+			if (!src)
+				continue;
+			HANDLE dup = 0;
+			if (!duplicate(src, (HANDLE)e->HandleValue, me_proc, &dup, 0,
+			               FALSE, DUPLICATE_SAME_ACCESS))
+				continue;
+			DWORD target = get_pid(dup);
+			if (target == me) {  
+				if (ga & (0x0020u | 0x0008u | 0x0002u | 0x0800u))
+					strong = 1;  
+				else if (ga & 0x0010u)
+					weak = 1;  
+			} else if (get_tid(dup) == me) {  
+				if (ga & (0x0010u | 0x0002u | 0x0200u))
+					strong = 1;  
+				else
+					weak = 1;
+			}
+			close_handle(dup);
+		}
+		for (int i = 0; i < cache_n; i++)
+			if (cache[i].handle)
+				close_handle(cache[i].handle);
+		result = strong ? AD_W_HANDLE : (weak ? AD_W_HANDLE_READ : 0);
+	}
+	if (buf && !scratch)
+		free_mem(buf, 0, MEM_RELEASE);
+	if (probe_proc)
+		close_handle(probe_proc);
+	if (probe_thread)
+		close_handle(probe_thread);
+	return result;
 }
 
  
- 
+  
+  
  
 
-int run_antidebug_checks(void *kernel32, void *ntdll)
+static int ad_fast_checks(void *kernel32, void *ntdll)
 {
-	if (!kernel32 || !ntdll)
-		return 0;
+	(void)kernel32;
+	tNtGetContextThread get_context =
+	    (tNtGetContextThread)as_find_export(ntdll, 0x1A946DF0u);
+	AD_SCORE s;
+	zero_mem(&s, sizeof(s));
+	s.debug_regs = check_debug_registers(get_context);
+	s.timing = check_timing();
+	s.fired = (s.debug_regs ? AD_F_DEBUG_REGS : 0) |
+	          (s.timing ? AD_F_TIMING : 0);
+	s.total = s.debug_regs + s.timing;
+	return s.total;
+}
 
-	 
+static int ad_deferred_checks(void *kernel32, void *ntdll, AD_SCRATCH *scratch)
+{
 	void *user32 = as_find_module(0xC0323159u);  
 	if (!user32) {
 		tLoadLibraryA load =
@@ -670,6 +759,8 @@ int run_antidebug_checks(void *kernel32, void *ntdll)
 	    (tGetCurrentProcess)as_find_export(kernel32, 0xABCBDC25u);
 	tGetCurrentProcessId current_pid =
 	    (tGetCurrentProcessId)as_find_export(kernel32, 0xBA31BF40u);
+	tGetCurrentThreadId current_tid =
+	    (tGetCurrentThreadId)as_find_export(kernel32, 0x218694D5u);
 	tGetProcessId get_pid =
 	    (tGetProcessId)as_find_export(kernel32, 0x9B3DAB69u);
 	tGetProcessIdOfThread get_tid =
@@ -681,8 +772,6 @@ int run_antidebug_checks(void *kernel32, void *ntdll)
 	tVirtualFree free_mem =
 	    (tVirtualFree)as_find_export(kernel32, 0x6BCBC4B2u);
 
-	tNtGetContextThread get_context =
-	    (tNtGetContextThread)as_find_export(ntdll, 0x1A946DF0u);
 	tNtQueryInformationThread query_thread =
 	    (tNtQueryInformationThread)as_find_export(ntdll, 0x5D756A21u);
 	tNtQuerySystemInformation query_system =
@@ -690,8 +779,6 @@ int run_antidebug_checks(void *kernel32, void *ntdll)
 
 	AD_SCORE s;
 	zero_mem(&s, sizeof(s));
-	s.debug_regs = check_debug_registers(get_context);
-	s.timing = check_timing();
 	s.window = check_windows(find_window);
 	s.process = check_processes(snapshot, process_first, process_next,
 	                            close_handle);
@@ -700,14 +787,26 @@ int run_antidebug_checks(void *kernel32, void *ntdll)
 	                                       close_handle, current_pid);
 	s.handle = check_handle_rights(query_system, open_process, duplicate,
 	                               current_process, current_pid, get_pid,
-	                               get_tid, close_handle, alloc, free_mem);
+	                               get_tid, close_handle, alloc, free_mem,
+	                               open_thread, current_tid, scratch);
 
-	s.fired = (s.debug_regs ? AD_F_DEBUG_REGS : 0) |
-	          (s.timing ? AD_F_TIMING : 0) | (s.window ? AD_F_WINDOW : 0) |
+	s.fired = (s.window ? AD_F_WINDOW : 0) |
 	          (s.process ? AD_F_PROCESS : 0) |
 	          (s.hidden_thread ? AD_F_HIDDEN_THREAD : 0) |
 	          (s.handle ? AD_F_HANDLE : 0);
-	s.total = s.debug_regs + s.timing + s.window + s.process +
-	          s.hidden_thread + s.handle;
+	s.total = s.window + s.process + s.hidden_thread + s.handle;
 	return s.total;
+}
+
+int run_antidebug_checks(void *kernel32, void *ntdll, u32 phase,
+                         AD_SCRATCH *scratch)
+{
+	if (!kernel32 || !ntdll)
+		return 0;
+	if (phase == AD_PHASE_STARTUP)
+		return ad_fast_checks(kernel32, ntdll);
+	if (phase == AD_PHASE_CHECKPOINT)
+		return ad_fast_checks(kernel32, ntdll) +
+		       ad_deferred_checks(kernel32, ntdll, scratch);
+	return 0;
 }

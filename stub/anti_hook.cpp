@@ -17,6 +17,7 @@
 #include <intrin.h>
 #include <stddef.h>
 #include "anti_hook.h"
+#include "freestanding.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -31,8 +32,10 @@ typedef size_t uptr;
 #define IS64 0
 #endif
 
-#define FNV_OFFSET 0x811C9DC5u
-#define FNV_PRIME 0x01000193u
+using fs::FNV_OFFSET;
+using fs::fnv_step;
+using fs::hash_ascii;
+using fs::hash_wide_n;
  
 #define H_NTQIP 0xDDEAABCAu  
 #define H_NTQSI 0xE054604Au  
@@ -45,9 +48,27 @@ typedef size_t uptr;
 #define H_NTCS 0xDC4604C2u  
 #define H_NTMVOS 0x6A12920Eu  
 #define H_NTDLL 0xA62A3B3Bu  
-#define H_NTUVOS 0x6447EE25u  
-#define H_KERNEL32 0xA3E6F6C3u  
-#define H_VIRTUALQUERY 0xEE64F538u  
+#define H_NTUVOS 0x6447EE25u
+#define H_KERNEL32 0xA3E6F6C3u
+#define H_VIRTUALQUERY 0xEE64F538u
+
+/* Known endpoint-security user-mode modules.  A match is only trusted
+ * when the module also carries a plausible Authenticode certificate
+ * directory, so an unsigned module cannot borrow the name. */
+#define H_EDR_MPCLIENT 0x7E521F8Du
+#define H_EDR_MPOAV 0xDB051174u
+#define H_EDR_MPENGINE 0x0EF50EC0u
+#define H_EDR_MPSVC 0x6C15DEA8u
+#define H_EDR_SYSFER 0xE98F7CDDu
+#define H_EDR_CYVERA 0x1A9655BFu
+#define H_EDR_HMPALERT 0xDF421AF2u
+#define H_EDR_CSFALCON 0xCCDE98B4u
+#define H_EDR_SENTINEL 0x881EF464u
+#define H_EDR_ATCUF 0x5779C1BEu
+#define H_EDR_MFEHIDK 0x120B27F1u
+
+#define AH_CERT_MIN 0x40
+#define AH_CERT_MAX 0x400000u
 
 #define AH_MAX_MODULES 256
 #define AH_MAX_NT 1024
@@ -63,32 +84,7 @@ static void zero_mem(void *p, u64 n)
 		b[i] = 0;
 }
 
-static u32 fnv_step(u32 h, u8 c)
-{
-	if (c >= 'A' && c <= 'Z')
-		c = (u8)(c + 32);
-	return (h ^ c) * FNV_PRIME;
-}
 
-static u32 hash_ascii(const char *s)
-{
-	u32 h = FNV_OFFSET;
-	while (*s)
-		h = fnv_step(h, (u8)*s++);
-	return h;
-}
-
-static u32 hash_wide_n(const wchar_t *w, u32 n)
-{
-	u32 h = FNV_OFFSET;
-	for (u32 i = 0; i < n; i++) {
-		wchar_t c = w[i];
-		if (c > 0xFF)
-			c = '?';
-		h = fnv_step(h, (u8)c);
-	}
-	return h;
-}
 
 
  
@@ -212,48 +208,56 @@ typedef struct {
 	int nmods;
 } AH_CTX;
 
+static bool edr_module_name(u32 h)
+{
+	return h == H_EDR_MPCLIENT || h == H_EDR_MPOAV ||
+	       h == H_EDR_MPENGINE || h == H_EDR_MPSVC ||
+	       h == H_EDR_SYSFER || h == H_EDR_CYVERA ||
+	       h == H_EDR_HMPALERT || h == H_EDR_CSFALCON ||
+	       h == H_EDR_SENTINEL || h == H_EDR_ATCUF ||
+	       h == H_EDR_MFEHIDK;
+}
+
+/* The security directory is a file offset/size pair.  Only the range is
+ * checked here (the certificate itself is not mapped); a signed EDR
+ * module has a size in the Authenticode range. */
+static bool signed_range(u32 off, u32 size)
+{
+	if (!off || size < AH_CERT_MIN || size > AH_CERT_MAX)
+		return false;
+	if (off > 0xFFFFFFFFu - size)
+		return false;
+	return true;
+}
+
+static bool module_is_trusted_edr(const AH_MODULE *mo)
+{
+	if (!mo || !mo->base || !mo->base_buf || mo->base_len < 2)
+		return false;
+	if (!edr_module_name(hash_wide_n(mo->base_buf, mo->base_len / 2)))
+		return false;
+	return signed_range(pe_dir_rva(mo->base, 4), pe_dir_size(mo->base, 4));
+}
+
 static int ldr_modules(AH_MODULE *out, int max)
 {
-#if IS64
-	u8 *peb = (u8 *)__readgsqword(0x60);
-	if (!peb)
+	u8 *head = fs::peb_ldr_head_checked();
+	if (!head)
 		return 0;
-	u8 *ldr = *(u8 **)(peb + 0x18);
-	if (!ldr)
-		return 0;
-	u8 *head = ldr + 0x10;
-#else
-	u8 *peb = (u8 *)__readfsdword(0x30);
-	if (!peb)
-		return 0;
-	u8 *ldr = *(u8 **)(peb + 0x0C);
-	if (!ldr)
-		return 0;
-	u8 *head = ldr + 0x0C;
-#endif
-	u8 *cur = *(u8 **)head;
+	u8 *cur = fs::ldr_entry_next(head);
 	int n = 0;
 	for (int guard = 0; cur && cur != head && guard < 4096; guard++) {
 		if (n < max) {
 			AH_MODULE *mo = &out[n];
-#if IS64
-			mo->base = *(u8 **)(cur + 0x30);
-			mo->size = *(u32 *)(cur + 0x40);
-			mo->full_len = *(u16 *)(cur + 0x48);
-			mo->full_buf = *(wchar_t **)(cur + 0x50);
-			mo->base_len = *(u16 *)(cur + 0x58);
-			mo->base_buf = *(wchar_t **)(cur + 0x60);
-#else
-			mo->base = *(u8 **)(cur + 0x18);
-			mo->size = *(u32 *)(cur + 0x20);
-			mo->full_len = *(u16 *)(cur + 0x24);
-			mo->full_buf = *(wchar_t **)(cur + 0x28);
-			mo->base_len = *(u16 *)(cur + 0x2C);
-			mo->base_buf = *(wchar_t **)(cur + 0x30);
-#endif
+			mo->base = fs::ldr_entry_base(cur);
+			mo->size = fs::ldr_entry_image_size(cur);
+			mo->full_len = fs::ldr_entry_full_name_len(cur);
+			mo->full_buf = fs::ldr_entry_full_name_buf(cur);
+			mo->base_len = fs::ldr_entry_name_len(cur);
+			mo->base_buf = fs::ldr_entry_name_buf(cur);
 			n++;
 		}
-		cur = *(u8 **)cur;
+		cur = fs::ldr_entry_next(cur);
 	}
 	return n;
 }
@@ -484,6 +488,10 @@ static void check_eat_all(AH_CTX *ctx, AH_SIGNALS *s)
 		AH_MODULE *mo = &ctx->mods[mi];
 		if (!mo->base || !pe64(mo->base))
 			continue;
+		if (module_is_trusted_edr(mo)) {
+			s->trusted_edr++;
+			continue;
+		}
 		check_eat(ctx, mi, s);
 	}
 }
@@ -495,6 +503,10 @@ static void check_iat(AH_CTX *ctx, AH_SIGNALS *s, bool deep)
 		u8 *m = mo->base;
 		if (!m || !pe64(m))
 			continue;
+		if (module_is_trusted_edr(mo)) {
+			s->trusted_edr++;
+			continue;
+		}
 		u32 soi = pe_size_of_image(m);
 		u32 imp_rva = pe_dir_rva(m, 1);
 		u32 imp_size = pe_dir_size(m, 1);
@@ -1198,8 +1210,12 @@ static void check_module_bounds(AH_CTX *ctx, AH_SIGNALS *s)
 					bad = true;
 			}
 		}
-		if (bad)
-			s->private_module++;
+		if (bad) {
+			if (module_is_trusted_edr(mo))
+				s->trusted_edr++;
+			else
+				s->private_module++;
+		}
 	}
 }
 

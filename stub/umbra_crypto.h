@@ -257,6 +257,22 @@ static inline void hmac_sha256(const u8 *key, u32 keylen, const u8 *msg,
 	ctx.final(out);
 }
 
+// Reversible 256-bit key wrap (XOR with a ChaCha20 stream under master).
+// `label` is a domain separator of at most 12 bytes; wrapping and unwrapping
+// are the same call.  Keep in sync with umbra_crypto.wrap_key().
+static inline void key_wrap(u8 key[32], const u8 master[32], const char *label)
+{
+	u8 nonce[12];
+	for (int i = 0; i < 12; i++)
+		nonce[i] = 0;
+	for (int i = 0; i < 12 && label[i]; i++)
+		nonce[i] = (u8)label[i];
+	ChaCha20 stream;
+	stream.init(master, nonce, 0);
+	for (int i = 0; i < 32; i++)
+		key[i] ^= stream.next_byte();
+}
+
 // Constant-time comparison of two 32-byte tags.
 static inline int tag_equal(const u8 a[32], const u8 b[32])
 {

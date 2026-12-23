@@ -2,18 +2,17 @@
 
 Per-module cost of the stub's extended layer on a short CLI payload (`tests\fixtures\hello.c`), captured with `bench\profile_startup.py` from a `/DUMBRA_PROFILE` stub build through `OutputDebugStringA` (median of 5 runs, TSC cycles). The extended layer is fixed startup cost: it runs before the payload entry point and dominates short CLI runs.
 
-Baseline `hello.exe` 9.36 ms -> protected 83.67 ms (median of 5 runs). Extended layer total: 202258465 cycles (88106.3 us at 2.30 GHz TSC).
+Baseline `hello.exe` 8.66 ms -> protected 27.76 ms (median of 5 runs). Extended layer total: 62514528 cycles (27232.2 us at 2.30 GHz TSC).
 
 | module | cycles | share | est. us |
 |---|---|---|---|
-| anti_debug | 141439900 | 69.9% | 61613.0 |
-| anti_vm | 44060704 | 21.8% | 19193.4 |
-| region_check | 8412917 | 4.2% | 3664.8 |
-| anti_hook | 2692473 | 1.3% | 1172.9 |
-| ah_iat | 1500014 | 0.7% | 653.4 |
-| ah_modules | 220478 | 0.1% | 96.0 |
-| ah_ssn | 129996 | 0.1% | 56.6 |
-| integrity | 1311 | 0.0% | 0.6 |
+| anti_vm | 59850005 | 95.7% | 26071.5 |
+| anti_hook | 1512551 | 2.4% | 658.9 |
+| ah_iat | 521090 | 0.8% | 227.0 |
+| ah_modules | 162357 | 0.3% | 70.7 |
+| ah_ssn | 160218 | 0.3% | 69.8 |
+| anti_debug | 156929 | 0.3% | 68.4 |
+| integrity | 1610 | 0.0% | 0.7 |
 | ah_iat_deep | 0 | 0.0% | 0.0 |
 | ah_eat | 0 | 0.0% | 0.0 |
 | ah_fresh | 0 | 0.0% | 0.0 |

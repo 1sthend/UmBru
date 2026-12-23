@@ -4,7 +4,7 @@ Umbra 保护工具包：驱动 Umbra 第一阶段保护流水线的发布版控�
 
 [한국어](README.md) | [English](README.en.md) | [日本語](README.ja.md) | [中文](README.zh.md)
 
-`umbra.exe` 解析保护选项，并以子进程方式驱动 `tools\pipeline.py`。流水线协调 PE 工具与 `stub\` 中的独立存根。`dropper.exe` 内嵌一个载荷可执行文件，将其释放到 `%TEMP%` 并运行。
+`umbra.exe` 解析保护选项，并以子进程方式驱动 `tools\pipeline.py`。流水线协调 PE 工具与 `stub\` 中的独立存根。`dropper.exe` 内嵌一个载荷可执行文件，将其映射到内存并作为子进程映像运行。
 
 ## 目录结构
 
@@ -37,7 +37,7 @@ Release (`cl /O2 /DNDEBUG`) 构建全部内容：
 - `build\stub\x64\stub.bin` + `stub_meta.txt`
 - `build\stub\x86\stub.bin` + `stub_meta.txt`
 - `build\dropper.exe` - 投放器，内嵌由 `tools\make_payload.py` 生成的
-  XOR 编码 C 数组载荷（载荷：`build\umbra.exe` 或 `--payload PATH`）
+  ChaCha20 加密 C 数组载荷（载荷：`build\umbra.exe` 或 `--payload PATH`）
 
 选项：`--clean`、`--payload PATH`、`--no-dropper`。
 
@@ -47,26 +47,35 @@ Release (`cl /O2 /DNDEBUG`) 构建全部内容：
 umbra.exe input.exe output.exe [options]
 ```
 
+<!-- options:begin -->
 | 选项 | 含义 |
 |---|---|
 | `--import-protect` | 保护导入表 (NXIT) |
-| `--resource-protect` / `--resource-tree` | 保护资源 / 整个资源树 (NXRS) |
+| `--resource-protect` | 保护资源 (NXRS) |
+| `--resource-tree` | 保护整个资源树 (NXRS，隐含 --resource-protect) |
 | `--private-iat` | 构建带逐槽密钥的私有 IAT |
 | `--lzma` | 对诱饵区段载荷做 LZMA 压缩 |
 | `--decoys N` | 诱饵区段数量（默认 8） |
 | `--seed HEX` | 主密钥，1..64 位十六进制（默认随机） |
 | `--stub PATH` | 存根数据块（默认 `build\stub\<arch>\stub.bin`） |
-| `--stub-entry HEX` / `--stub-tls-entry HEX` | 存根 / TLS 入口偏移 |
+| `--stub-entry HEX` | 存根入口偏移 |
+| `--stub-tls-entry HEX` | TLS 入口偏移（隐含 --allow-tls） |
+| `--stub-config HEX` | 存根配置位（bit0 = 强制，bit1 = 区域门，bit2 = 需要 NXIC，bit3 = 需要守卫） |
 | `--cfg-policy POLICY` | 守卫 CFG 策略：`remap`、`preserve`、`strict` |
 | `--allow-tls` | 允许 TLS 回调链 |
 | `--integrity` | 构建 NXIC 完整性表 |
 | `--korean-gate` | 在韩国以外拒绝运行（区域门） |
 | `--log-only` | 动态检查仅记录日志（默认：强制执行） |
+| `--enterprise` | 企业安全配置：面向签名/VDI/EDR 部署的动态检查仅记录日志（隐含 `--log-only`） |
 | `--fake-sections N` | 添加 N 个伪区段 |
-| `--guard` | 在诱饵区段设置 `PAGE_GUARD` + VEH |
-| `--keep-crt` / `--scrub-delay` | 保留 CRT 导入描述符 / 清理延迟加载描述符 |
-| `--analyze` / `--verbose` / `--dry-run` | 分析输入 / 输出每步 / 打印命令与 JSON 摘要 |
+| `--guard` | 在诱饵、OEP 与 IAT 页面上设置 `PAGE_GUARD` + VEH |
+| `--keep-crt` | 保留 CRT 导入描述符 |
+| `--scrub-delay` | 清理延迟加载描述符 |
+| `--analyze` | 分析输入 |
+| `--verbose` | 输出每步 |
+| `--dry-run` | 打印命令与 JSON 摘要 |
 | `--help` | 显示帮助 |
+<!-- options:end -->
 
 示例：
 

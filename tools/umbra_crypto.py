@@ -148,6 +148,27 @@ def hmac_sha256(key, data):
 
 # ------------------------------------------------------------ key helpers
 
+MASTER_LABEL = b"UMBRA-STUB-MASTER-v1"
+
+
+def master_key(slot_key):
+    """Table-key master derived from the stub slot key (see slot_codec.py)."""
+    return hmac_sha256(bytes(slot_key), MASTER_LABEL)
+
+
+def wrap_key(key, master, label):
+    """Reversible key wrap: XOR with a ChaCha20 stream under `master`.
+
+    `label` is a domain separator (at most 12 bytes) used as the nonce, so the
+    same key wrapped for NXIT, NXRS and NXIC yields unrelated blobs.  The
+    operation is its own inverse.
+    """
+    key = bytes(key)
+    nonce = (bytes(label) + b"\0" * 12)[:12]
+    stream = chacha20_xor(b"\0" * len(key), bytes(master), nonce)
+    return bytes(a ^ b for a, b in zip(key, stream))
+
+
 def parse_key(text):
     """Parse a hex seed (1..64 digits, optional 0x) into a 32-byte key."""
     if isinstance(text, int):
@@ -212,6 +233,16 @@ def self_test():
     block = chacha20_block(key, 1, nonce)
     check("chacha20 rfc8439 block",
           block[:16].hex() == "10f1e7e4d13b5915500fdd1fa32071c4")
+
+    master = sha256(b"master")
+    secret = sha256(b"secret")
+    wrapped = wrap_key(secret, master, b"NXIT-KEY")
+    check("key wrap roundtrip",
+          wrap_key(wrapped, master, b"NXIT-KEY") == secret)
+    check("key wrap domain separation",
+          wrap_key(wrapped, master, b"NXRS-KEY") != secret)
+    check("master key deterministic",
+          master_key(b"slot" * 8) == master_key(b"slot" * 8))
     return 0 if ok else 1
 
 

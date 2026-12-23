@@ -93,6 +93,23 @@ static void test_rearm_is_exclusive(void)
 	CHECK(p.state == GP_READY);
 }
 
+static void test_linger_resets(void)
+{
+	GUARD_PAGE p = { 0 };
+	gp_enter(&p);
+	CHECK(gp_claim_decrypt(&p, no_yield) == 0);
+	p.linger = 9;
+	gp_publish_decrypted(&p, 1, 0);
+	CHECK(p.linger == 0);       // decrypt starts a fresh linger window
+	CHECK(p.exec_seen == 1);
+	gp_leave(&p);
+	p.linger = 42;
+	CHECK(gp_claim_rearm(&p) == 1);
+	gp_finish_rearm(&p);
+	CHECK(p.linger == 0);       // re-encrypt clears it
+	CHECK(p.state == GP_GUARDED);
+}
+
 int main(void)
 {
 	test_wx_policy();
@@ -100,11 +117,12 @@ int main(void)
 	test_concurrent_access_keeps_page();
 	test_ready_fast_path();
 	test_rearm_is_exclusive();
+	test_linger_resets();
 	if (g_failures) {
 		printf("guard_test_wx: %d failure(s)\n", g_failures);
 		return 1;
 	}
 	printf("guard_test_wx: PASS (W^X policy, rearm after repeated faults, "
-	       "concurrent page kept decrypted)\n");
+	       "concurrent page kept decrypted, bounded linger)\n");
 	return 0;
 }

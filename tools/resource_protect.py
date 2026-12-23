@@ -7,8 +7,9 @@ import sys
 import tempfile
 
 import umbra_crypto
+from pe_common import (MASK32, PE, PeError, ProtectError, align,
+                       append_section, u16, u32, u64, update_checksum)
 
-MASK32 = 0xFFFFFFFF
 NXRS_TAG = b"NXRS"
 NXRS_VERSION = 1
 TABLE_SECTION = b".nxres"
@@ -18,32 +19,6 @@ RT_VERSION = 16
 MUI_TYPE_NAME = "MUI"
 VS_FIXEDFILEINFO_SIG = 0xFEEF04BD
 DEFAULT_TEST_SEED = "1234ABCD"
-
-
-class PeError(Exception):
-    pass
-
-
-class ProtectError(Exception):
-    pass
-
-
-def u16(d, o):
-    return struct.unpack_from("<H", d, o)[0]
-
-
-def u32(d, o):
-    return struct.unpack_from("<I", d, o)[0]
-
-
-def u64(d, o):
-    return struct.unpack_from("<Q", d, o)[0]
-
-
-def align(v, a):
-    return (v + a - 1) & ~(a - 1)
-
-
 
 
 
@@ -65,66 +40,6 @@ def kdf(key, typ, name, lang, nonce):
 
 def crypt(buf, key):
     return umbra_crypto.chacha20_xor(bytes(buf), key, ZERO_NONCE)
-
-
-
-
-
-
-class PE:
-    def __init__(self, data):
-        self.data = data
-        if len(data) < 0x40:
-            raise PeError("file too small")
-        e = u32(data, 0x3C)
-        if e + 24 > len(data) or bytes(data[e:e + 4]) != b"PE\0\0":
-            raise PeError("bad PE signature")
-        self.e = e
-        self.nsec = u16(data, e + 6)
-        self.opt_size = u16(data, e + 20)
-        self.opt = e + 24
-        magic = u16(data, self.opt)
-        if magic == 0x10B:
-            self.pe32p = False
-        elif magic == 0x20B:
-            self.pe32p = True
-        else:
-            raise PeError("unknown optional-header magic 0x%x" % magic)
-        self.ptr = 8 if self.pe32p else 4
-        self.image_base = u64(data, self.opt + 24) if self.pe32p else u32(data, self.opt + 24)
-        self.entry = u32(data, self.opt + 16)
-        self.sa = u32(data, self.opt + 32)
-        self.fa = u32(data, self.opt + 36)
-        self.size_of_image = u32(data, self.opt + 56)
-        self.size_of_headers = u32(data, self.opt + 60)
-        self.ndirs = u32(data, self.opt + (108 if self.pe32p else 92))
-        self.dd = self.opt + (112 if self.pe32p else 96)
-        self.sec = self.opt + self.opt_size
-        self.sections = []
-        for i in range(self.nsec):
-            o = self.sec + 40 * i
-            name = bytes(data[o:o + 8]).rstrip(b"\0")
-            vs, va, rs, rp = struct.unpack_from("<IIII", data, o + 8)
-            self.sections.append(dict(hdr=o, name=name, vsize=vs, va=va,
-                                      rawsize=rs, rawptr=rp, chars=u32(data, o + 36)))
-
-    def dir(self, i):
-        if i >= self.ndirs:
-            return 0, 0
-        return struct.unpack_from("<II", self.data, self.dd + 8 * i)
-
-    def set_dir(self, i, rva, size):
-        if i >= self.ndirs:
-            return
-        struct.pack_into("<II", self.data, self.dd + 8 * i, rva, size)
-
-    def rva_to_off(self, rva, size=1):
-        if rva < self.size_of_headers and rva + size <= self.size_of_headers:
-            return rva
-        for s in self.sections:
-            if s["va"] <= rva and rva + size <= s["va"] + s["rawsize"]:
-                return s["rawptr"] + (rva - s["va"])
-        raise PeError("RVA 0x%x (+0x%x) is not mapped to file data" % (rva, size))
 
 
 
@@ -245,44 +160,6 @@ def has_vs_version_signature(pe, leaf):
 
 
 
-
-
-def append_section(pe, name, payload, chars):
-    data = pe.data
-    if any(s["name"] == name for s in pe.sections):
-        raise ProtectError("section %r already exists" % name)
-    hdr = pe.sec + 40 * pe.nsec
-    first_raw = min((s["rawptr"] for s in pe.sections if s["rawptr"]),
-                    default=pe.size_of_headers)
-    if hdr + 40 > pe.size_of_headers or hdr + 40 > first_raw:
-        raise ProtectError("no room in the headers for a new section")
-    raw = align(len(data), pe.fa)
-    top = max([pe.size_of_image] + [s["va"] + max(s["vsize"], s["rawsize"])
-                                    for s in pe.sections])
-    va = align(top, pe.sa)
-    data.extend(b"\0" * (raw - len(data)))
-    raw_size = align(len(payload), pe.fa)
-    struct.pack_into("<8sIIIIIIHHI", data, hdr, name.ljust(8, b"\0"),
-                     len(payload), va, raw_size, raw, 0, 0, 0, 0, chars)
-    data.extend(payload)
-    data.extend(b"\0" * (raw_size - len(payload)))
-    struct.pack_into("<H", data, pe.e + 6, pe.nsec + 1)
-    struct.pack_into("<I", data, pe.opt + 56, align(va + len(payload), pe.sa))
-    return va
-
-
-def update_checksum(pe):
-    data = pe.data
-    off = pe.opt + 64
-    struct.pack_into("<I", data, off, 0)
-    total = 0
-    for i in range(0, len(data) - 1, 2):
-        total += data[i] | (data[i + 1] << 8)
-        total = (total & 0xFFFF) + (total >> 16)
-    if len(data) & 1:
-        total += data[-1]
-    total = (total & 0xFFFF) + (total >> 16)
-    struct.pack_into("<I", data, off, (total + len(data)) & MASK32)
 
 
 def protect_bytes(src, key, table_name=TABLE_SECTION):

@@ -38,6 +38,26 @@ subsystem each and are linked into the same blob by `stub\build_stub.py`.
 | `umbra_crypto.h` | ChaCha20, SHA-256 and HMAC-SHA256 (header-only). |
 | `anti_vm.h`, `anti_hook.h`, `anti_signals.h`, `pcs.h`, `decision_engine.h`, `integrity.h`, `region_check.h` | Subsystem interfaces. |
 
+### 2.1 anti-VM string probes (`cs_N` / `ws_N`)
+
+`anti_vm.cpp` keeps its string literals out of `.rdata` with small probe
+functions: `cs_N` writes a narrow `char` literal and `ws_N` a wide
+`wchar_t` literal into a volatile caller buffer, one character at a time.
+`N` is a stable probe id, not a call order, and the ids are grouped by check
+family:
+
+| Ids | Family |
+|---|---|
+| `cs_0`..`cs_6` | Hypervisor vendor names (VMware, VirtualBox, KVM, TCG, Microsoft Hv, Xen, Parallels). |
+| `cs_7`..`cs_21` | Registry/process/BIOS tokens (VMware tools, VBox, QEMU, KVM, SeaBIOS, Bochs, Xen, Parallels, Hyper-V, bhyve). |
+| `ws_22`..`ws_31` | Firmware manufacturer/product strings and the registry keys/values read for them. |
+| `ws_32`..`ws_46` | Process and service names scanned for VM guests. |
+| `cs_47`..`cs_50` | Sandbox DLL names. |
+| `ws_51`..`ws_61` | Disk/GPU vendor markers matched against registry values. |
+| `ws_62`, `ws_63` | Disk enumeration registry key/value. |
+| `ws_64`..`ws_67` | GPU class-instance keys; one table-driven helper writes the shared prefix plus the instance digit. |
+| `ws_68` | Driver description value name. |
+
 Packer-side counterparts live in `tools\`: `pipeline.py` (stage driver),
 `inflate_sections.py` (stub/decoy/NXIT/NXRS injection, TLS rewrite),
 `umbra_post.py` (LZMA re-encoding, guard arming, NXIC, fake sections),
@@ -80,7 +100,7 @@ The slot area is addressed relative to `stub_entry`:
 | Offset | Name | Meaning |
 |---|---|---|
 | `0x3F4` | `STUB_MAGIC_SLOT` | `FP_STUB_MAGIC ^ FP_STUB_MAGIC_KEY`; used to locate the slot block. |
-| `0x3F8` | `STUB_ENTRY_OFFSET` | Original entry RVA. `stub_entry` falls back to `AddressOfEntryPoint` when zero. |
+| `0x3F8` | `STUB_ENTRY_OFFSET` | Encoded OEP delta: `(oep_rva - stub_entry_rva) ^ mask`. Not the OEP itself. |
 | `0x3FC` | `STUB_TABLE_SLOT` | NXIT import table RVA. |
 | `0x400` | `STUB_RES_SLOT` | NXRS resource table RVA. |
 | `0x404` | `STUB_NXIC_SLOT` | NXIC integrity table RVA. |
@@ -89,11 +109,15 @@ The slot area is addressed relative to `stub_entry`:
 | `0x410` | `STUB_TLS_INDEX_SLOT` | RVA of the TLS index cell that must be restored around TLS chaining. |
 | `0x414` | `STUB_TLS_ORIG_SLOT` | RVA of the original first TLS callback. |
 | `0x418` | `STUB_REGION_SLOT` | Region record written by `region_check()`. |
-| `0x41C` | `STUB_GUARD_SLOT` | RVA of the guard target. |
-| `0x420` | `STUB_GUARD_SIZE_SLOT` | Size of the guard target. |
+| `0x41C` | `STUB_GUARD_SLOT` | RVA of guard region 0 (decoy span). |
+| `0x420` | `STUB_GUARD_SIZE_SLOT` | Size of guard region 0. |
 | `0x424` | `STUB_MARKER_SLOT` | Section-name marker for decoy sections. |
-| `0x428`..`0x43F` | reserved | Part of the encoded block. |
-| `0x440` | `SLOT_BLOCK_END` | End of the encoded block (18 words). |
+| `0x428` / `0x42C` | `STUB_GUARD2_SLOT` / `_SIZE` | Guard region 1 (OEP page). |
+| `0x430` / `0x434` | `STUB_GUARD3_SLOT` / `_SIZE` | Guard region 2 (IAT pages). |
+| `0x438` | `STUB_GUARD_MASK_SLOT` | Regions the stub must arm; a zeroed slot is fatal. |
+| `0x43C` | `STUB_OEP_MAC_SLOT` | 32-bit HMAC tag over the encoded OEP word (relocated from `0x428`). |
+| `0x440`..`0x45F` | slot MAC | HMAC-SHA256 over the 18 data words (8 words). |
+| `0x460` | `SLOT_BLOCK_END` | End of the encoded block (26 words). |
 
 `STUB_CONFIG_SLOT` bits:
 
@@ -101,19 +125,44 @@ The slot area is addressed relative to `stub_entry`:
 |---|---|
 | 0 | Enforce the decision engine. `0` means log-only (`dcfg.log_only = 1`). |
 | 1 | Refuse to run outside Korea when the region record is valid. |
+| 2 | NXIC is part of this build (set by `--integrity`): a missing or invalid table is a hard failure, not a silent skip. |
+| 3 | Guard is required: zero guard slots or a failed arm are fatal. |
 
 ### 3.3 Slot encoding
 
-`0x3F8..0x43F` is stored XORed with a ChaCha20 keystream:
+`0x3F8..0x45F` is stored XORed with a ChaCha20 keystream:
 
 * key = `SHA-256("UMBRA-SLOT-v2" || <128 bytes of stub code before stub_entry>)`
 * nonce = `"SLOTBLOCK\0\0\1"`, counter = 0
 * each 32-bit word is XORed with one keystream word.
 
-The stub decodes the block into a stack copy (`slots_decode`) and the packer
-writes it through `tools\slot_codec.py`. Nothing in the block is readable at
-rest. The magic word at `0x3F4` is outside the encoded range and is checked
-separately during location.
+The last eight words are the HMAC-SHA256 tag of the eighteen data words,
+keyed with `HMAC-SHA256(slot key, "UMBRA-SLOT-MAC-v1")` and computed over the
+words in little-endian order. The stub decodes the block into a stack copy
+(`slots_decode`), verifies the tag in constant time and returns failure on a
+mismatch; both the TLS entry and the entry point then terminate through
+`fail_closed()` (`ExitProcess(0xC0000001)`, or `__fastfail` if it cannot be
+resolved). The x86 slot search only accepts a block with a valid MAC, and
+surfaces a plausible-looking block with a bad MAC to the caller instead of
+falling back to the OEP. A patched OEP, NXIC RVA, guard RVA/size, config word
+or table RVA therefore never reaches the original entry point. The packer
+writes the block through `tools\slot_codec.py`. Nothing in the block is
+readable at rest. The magic word at `0x3F4` is outside the encoded range and
+is checked separately during location.
+
+The MAC is tamper evidence, not a secret: its key is derived from stub bytes
+that ship in the image, so an attacker who understands the format can
+recompute it. It stops blind patching and makes every slot word mutually
+bound.
+
+The OEP word is additionally bound to the stub itself. `0x3F8` holds
+`delta ^ mask`, where `delta = oep_rva - stub_entry_rva` and
+`mask = HMAC-SHA256(slot key, "UMBRA-OEP-MASK")[0..4]`; `0x428` holds
+`HMAC-SHA256(slot key, "OEP1" || encoded)[0..4]`. At run time
+`slot_entry_rva()` verifies the tag, rebuilds `oep_rva = (stub - image) + delta`
+from the relocated stub pointer and fails closed on a mismatch. The plain OEP
+is therefore never present in the slot block, at rest or in its decoded stack
+copy; the decoded copy is wiped before control reaches the OEP.
 
 ## 4. Control flow
 
@@ -128,8 +177,9 @@ records the original callback RVA and the TLS index RVA in slots `0x410` /
    `NumberOfSections` and `SizeOfImage`.
 2. `locate_stub()` returns the stub base: `stub_entry` on x64; on x86 it scans
    the section containing the return address for the encoded magic word.
-3. `stub_config()` decodes the slot block and derives `seed_key` from the
-   slot key.
+3. `stub_config()` decodes and MAC-checks the slot block, then derives the
+   table master key (`HMAC-SHA256(slot key, "UMBRA-STUB-MASTER-v1")`). A MAC
+   mismatch terminates the process (`fail_closed`).
 4. `kernel32_module()`, `load_library_a()` and `virtual_protect_fn()` resolve
    the only three APIs needed this early, by hash.
 5. `first_stage_flag()` returns the once-only flag (`g_first_stage_done` on
@@ -172,31 +222,47 @@ records the original callback RVA and the TLS index RVA in slots `0x410` /
 
 1. `find_self_section()` locates the stub's own section.
 2. `patch_abs_relocs()` applies the absolute-fixup table described in 3.1.
-3. `integrity_arm()` validates the NXIC header and stores the table pointer
-   and size in `NXIC_CTX`.
-4. `run_extended_layer()`:
+3. `integrity_arm()` validates the NXIC header (magic, version, count,
+   self-hash) and stores the table pointer and size in `NXIC_CTX`. Config bit 2
+   marks NXIC as required; if it is set and arming fails, enforce mode calls
+   `ExitProcess(0xC0000002)` and log-only mode continues with a capped hard
+   signal.
+4. Resolves `CreateThread`, `Sleep`, `ExitProcess`, `GetCurrentThreadId` and
+   `VirtualAlloc`, allocates `CP_STATE`, copies the NXIC context, and starts
+   the checkpoint thread (x64 and x86) before the startup checks, so its
+   first deferred pass can overlap the tail of startup.
+5. `run_extended_layer()`:
    * builds four `pcs::CheckDef` entries (anti-debug, anti-VM, anti-hook,
      integrity) plus two decoys,
    * builds a schedule (section 6.3),
    * busy-waits for each arrival with `_mm_pause()` and runs the real checks
-     through `run_check()`,
+     through `run_check()` - anti-debug contributes only its in-process DRx
+     and timing checks here, the window/process/thread/handle scans run on
+     the checkpoint thread,
    * feeds the resulting `de_signal` array to `de_step()`,
+   * when config bit 0 is set, raises the hard floor to `TERMINATE` and
+     refuses (`0xC0000002`) on a `TERMINATE` band; family caps and
+     `min_families` still keep one weak family from terminating,
    * packs the result into `STUB_DECISION_SLOT`.
-5. `region_check()` writes `STUB_REGION_SLOT`.
-6. Resolves `CreateThread`, `Sleep`, `ExitProcess`, `GetCurrentThreadId` and
-   `VirtualAlloc`, allocates `CP_STATE`, copies the NXIC context, and starts
-   the checkpoint thread (x64 only).
+6. `region_check()` writes `STUB_REGION_SLOT` only when config bit 1 (the
+   region gate) is set - it queries the registry, environment and file
+   system, so ungated builds skip it.
 7. If config bit 1 is set and the region record is valid but not Korea,
    `ExitProcess(0xC0000003)`.
 
 ### 4.4 Checkpoint thread
 
-The checkpoint thread keeps watching after startup:
+The checkpoint thread keeps watching after startup on both architectures
+(the entry is `__stdcall`, the native thread ABI on x86, and the anti-debug
+x86 `CONTEXT` layout is already defined in `anti_debug.cpp`):
 
-* sleep `CP_DELAY` (1200 ms) once,
+* sleep `CP_DELAY` (200 ms) once,
 * loop forever:
-  * run `integrity_check()` and `run_antidebug_checks()`,
-  * build two signals and step a private decision engine,
+  * run `integrity_check()` and `run_antidebug_checks()` (fast checks plus
+    the deferred window/process/thread/handle scans; the system handle
+    table buffer and object type indexes are cached in `CP_STATE`),
+  * build the integrity/anti-debug/anti-VM signals plus one rotating deep
+    anti-hook family and step a private decision engine,
   * if not log-only and the applied response is `TERMINATE`, call
     `ExitProcess(0xC0000002)`,
   * sleep `CP_INTERVAL` (3000 ms), or spin with `_mm_pause()` if `Sleep`
@@ -204,9 +270,10 @@ The checkpoint thread keeps watching after startup:
 
 ### 4.5 OEP handoff
 
-After the extended layer, `arm_guard()` optionally arms the guard subsystem
-(section 5), then the stub calls `image + entry_rva`. If the OEP returns, the
-stub spins forever. The stub never returns to the loader.
+After the extended layer, `transfer_to_oep()` derives the OEP from the tagged
+slot delta (section 3.3), optionally arms the guard subsystem (section 5),
+wipes the decoded slot copy and calls `image + entry_rva`. If the OEP returns,
+the stub spins forever. The stub never returns to the loader.
 
 ### 4.6 Flow diagram
 
@@ -223,8 +290,10 @@ loader
         find image/stub -> decode slots -> first_stage (if not done)
         -> extended_layer
              patch relocations -> arm NXIC
+             -> checkpoint thread (x64/x86)
              -> PCS checks -> decision engine -> decision record
-             -> region check -> checkpoint thread (x64)
+             -> optional startup refusal
+             -> region check (only when gated)
         -> optional region refusal
         -> arm_guard (optional)
         -> OEP
@@ -235,21 +304,43 @@ loader
 
 ### 5.1 Arming
 
-`arm_guard()` runs only when the guard RVA and size slots are non-zero and
-`VirtualProtect`/`kernel32` are available. It:
+`arm_guard()` runs when at least one guard RVA/size slot pair is non-zero and
+`VirtualProtect`/`kernel32` are available. It covers up to three regions
+(decoy span, OEP page, IAT pages), each page-aligned and capped by
+`GUARD_MAX_PAGES` (64) in total. Region 0 spans every decoy section (the
+packer takes the first decoy's RVA and the last decoy's end). It:
 
 1. resolves `AddVectoredExceptionHandler`, `VirtualQuery`, `VirtualAlloc`,
    `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `SwitchToThread` and
    `GetCurrentThreadId`,
 2. allocates a TLS index and a `GUARD_CTX` with `VirtualAlloc`,
-3. fills the context with the image, guard range, key (first word of the
-   guarded range) and resolver pointers,
+3. fills the context with the regions, keys (first word of each region,
+   captured before encryption), stub section range (for foreign-fault and
+   hardware-breakpoint tracking) and resolver pointers,
 4. temporarily makes the page holding `g_guard` writable and publishes the
    context,
-5. registers `guard_veh` as a vectored exception handler,
-6. sets the guarded range to `GUARD_PROT` (`PAGE_GUARD | PAGE_READONLY`).
+5. registers `guard_veh` as a vectored exception handler and verifies it,
+6. raises region 0 to `GUARD_PROT` (`PAGE_GUARD | PAGE_READONLY`) and
+   encrypts the payload regions (OEP, IAT) first, first word included, so a
+   dump does not reveal the key.
 
-Up to `GUARD_MAX_PAGES` (64) pages are tracked.
+Region 0 is the decoy the packer already encrypted: its stored key word is
+left as is. Region 1 is the page holding the OEP and region 2 the pages
+holding the NXIT IAT slots, so the real payload, not only the decoy, is
+guarded. `STUB_GUARD_MASK_SLOT` records which regions the packer armed; a
+zeroed slot or an arm failure with config bit 3 set exits with
+`0xE0000004` / `0xE0000003`.
+
+`guard_verify()` checks that the handler item is still linked in the VEH
+chain (both neighbours point back to it), that its handler pointer is
+unchanged and that the first `GUARD_HANDLER_BYTES` of `guard_veh` still hash
+to the value recorded at arm time. It runs at arm, on the first guard fault
+and from the checkpoint thread every tick; a failure is a hard exit
+(`0xE0000002`).
+
+`first_stage()` skips every decoy section inside the guard range, so guarded
+decoys are never eagerly decrypted. Up to `GUARD_MAX_PAGES` (64) pages are
+tracked.
 
 ### 5.2 TLS state word
 
@@ -276,7 +367,7 @@ Each `GUARD_PAGE` has a lock state and counters:
 | `GP_READY` (2) | Page is decrypted and usable. |
 
 Counters: `users` (threads inside the page), `waiters`, `faults`, `shared`,
-`exec_seen`, `rwx`.
+`exec_seen`, `rwx`, `linger` (single-step events spent kept decrypted).
 
 Transitions:
 
@@ -308,7 +399,13 @@ GP_GUARDED ----------------> GP_DECRYPTING ---------------> GP_READY
 | `0x80000001` | Guard page | Validate the fault address (fall back to `ExceptionAddress`), claim the page, decrypt it, set it to RW or RX depending on access/execute intent, publish `READY`, set the trap flag, and return `EXCEPTION_CONTINUE_EXECUTION`. |
 | `0xC0000005` | Access violation, execute | Same claim/decrypt path, always restoring RX; a page already decrypted by another thread is marked `exec_seen` and dropped to RX. Ignored when already in the handler phase. |
 | `0xC0000005` | Access violation, write | Only when not nested in a foreign phase, the page is `GUARDED`, and `VirtualQuery` still reports `PAGE_GUARD`. Claim, decrypt to RW, publish, trap. |
-| `0x80000004` | Single step | Clear the trap flag, release pages that no longer contain the IP, remember the page holding the IP as `KEPT`, and re-arm idle pages after a quiescence check (256 yields and an unchanged fault sequence). |
+| `0x80000004` | Single step | Clear the trap flag, release pages that no longer contain the IP, remember the page holding the IP as `KEPT`, and re-arm idle pages after a quiescence check (256 yields and an unchanged fault sequence). A kept page is re-encrypted after `GUARD_LINGER_MAX` further traps, so it cannot stay `READY` forever. |
+
+Before handling, the VEH records two signals in `GUARD_CTX`: a fault whose
+`ExceptionAddress` lies outside the stub section (`foreign_faults`, including
+decoy execution and faults driven by injected code) and debug registers that
+are set in the exception context (`hw_breakpoints`). The checkpoint thread
+turns both into a hard anti-debug signal for the decision engine.
 
 ### 5.5 W^X and concurrency rules
 
@@ -322,6 +419,9 @@ GP_GUARDED ----------------> GP_DECRYPTING ---------------> GP_READY
   suppresses page re-arming to avoid racing other threads.
 * Re-arming waits for `users == 0`, `shared == 0`, a stable fault sequence,
   and then re-encrypts the page and restores `PAGE_GUARD`.
+* A page that stays `KEPT` because execution remains on it is re-encrypted
+  once its linger count reaches `GUARD_LINGER_MAX`; the next fetch faults and
+  decrypts it again, so plaintext exposure is bounded, not permanent.
 
 ## 6. Decision engine
 
@@ -341,9 +441,9 @@ Producers:
 | Family | Producer | Weight | Hard flag |
 |---|---|---|---|
 | anti-debug | `run_antidebug_checks()` | score, capped at 255 | score >= `AD_THRESHOLD` (6) |
-| anti-VM | `anti_vm_score()` | score, capped at 255 | `ANTI_VM_RESULT.hard` (sandbox DLL family) |
+| anti-VM | `anti_vm_score()` | score, capped at 255; 0 when whitelisted | `ANTI_VM_RESULT.hard` (sandbox DLL plus at least two other families) |
 | anti-hook | `anti_hook_scan()` | `AH_SIGNALS.score`, capped at 255 | never |
-| integrity | `integrity_check()` | `2 * mismatches`, capped at 10 | any mismatch |
+| integrity | `integrity_check()` | `2 * mismatches`, capped at 10; 10 when the required table is missing/invalid | any mismatch, or missing/invalid required table |
 
 The extended layer also passes scheduler metadata (`shape`, `cost`) but the
 signal content is only family/weight/hard.
@@ -411,37 +511,78 @@ when config bit 1 is set, the record is valid, and Korea is not set.
 
 ## 8. Integrity (NXIC)
 
-The NXIC table is a 44-byte header (`magic[4]`, version, reserved, count,
-`key[32]`) followed by 40-byte records (`rva`, `size`, `tag[32]`).
-`integrity_arm()` validates the header magic (HMAC-SHA256 of `"NXIC"` with
-the table key), version 2, reserved field and count bounds. `integrity_check()`
-recomputes the HMAC-SHA256 tag of every region, compares it in constant time,
-and returns the mismatch count (or `-1` for an invalid table/image). The size
-field is masked with `NXIC_SIZE_MASK`; the high bit is reserved as a dynamic
-marker in the format.
+The NXIC table is a 76-byte header (`magic[4]`, version, reserved, count,
+`key[32]`, `tag[32]`) followed by 40-byte records (`rva`, `size`, `tag[32]`).
+`magic` is HMAC-SHA256 of `"NXIC"` with the table key, truncated to four bytes.
+`tag` is the header self-hash: HMAC-SHA256 of
+`"NXIC-HDR" || magic || version || reserved || count` with the same key. It is
+compared in constant time, so a zeroed header or an edited version, count or
+key is rejected instead of silently turning the table into an empty one.
+
+`integrity_arm()` validates the magic, version 3, reserved field, count bounds
+and header self-hash, then stores the table pointer and size in `NXIC_CTX`.
+`integrity_check()` recomputes the HMAC-SHA256 tag of every region and
+compares it in constant time, returning the mismatch count. It returns `-1`
+when a required table is missing or invalid. Callers turn that into a
+`DE_SIG_HARD` signal with weight 10 (the integrity family cap); enforce mode
+refuses at startup with `ExitProcess(0xC0000002)` and the checkpoint thread
+terminates after its hysteresis. Without a table (a build that did not use
+`--integrity`) the check returns 0 rather than signalling.
 
 ## 9. Import and resource protection (NXIT/NXRS)
 
-* NXIT header: `magic[4]`, version, flags, count, `key[32]`; records carry
-  `dll_hash`, `func_hash`, `iat_rva`, `key`. A 4096-byte encrypted DLL-name
-  pool follows the records.
-* NXRS header: `magic[4]`, version, flags, count, `key[32]`; records carry
-  `type`, `name`, `lang`, `data_rva`, `size`, `nonce`.
+* NXIT header: `magic[4]`, version, flags, count, `key[32]` (wrapped as
+  `ChaCha20(master, "NXIT-KEY")`); 12-byte records carry obfuscated
+  `dll_hash`, `func_hash`, `iat_rva`. The per-record key is derived,
+  `HMAC-SHA256(table key, "NXIT-REC" || index)[0:4]`, not stored. A DLL-name
+  pool encrypted with the table key follows the records.
+* NXRS header: `magic[4]`, version, flags, count, `key[32]` (wrapped as
+  `ChaCha20(master, "NXRS-KEY")`); records carry `type`, `name`, `lang`,
+  `data_rva`, `size`, `nonce`.
 * Header magics are HMAC-SHA256 tags over the literal `"NXIT"`, `"NXRS"` or
-  `"NXIC"`, truncated to four bytes; per-record keys are domain-separated
-  HMAC derivations.
+  `"NXIC"`, truncated to four bytes; per-record and per-leaf keys are
+  domain-separated HMAC derivations.
+
+### 9.1 What must still be stored
+
+Only values the stub cannot recompute are kept; everything sensitive is
+wrapped, obfuscated or derived:
+
+* the slot block (OEP, table RVAs, TLS slots, config, guard range, marker) -
+  required to find and drive every subsystem; encrypted and MACed;
+* NXIT: count, the wrapped table key, the obfuscated per-record
+  DLL/function hashes and IAT RVAs, and the encrypted DLL-name pool. The
+  original import descriptors and names are gone;
+* NXRS: count, the wrapped table key and the resource leaf coordinates
+  (`type`, `name`, `lang`, `data_rva`, `size`, `nonce`) - the coordinates are
+  needed to find the leaves because the resource tree stays intact;
+* NXIC: count, the wrapped table key, and per-region `rva`/`size`/`tag` (the
+  tags are the integrity values themselves);
+* the guard key (first word of the guarded range) and the stub code that
+  derives the slot key and master key.
+
+The seed itself is never stored: the slot key comes from stub code bytes, and
+the table keys are only present wrapped under the master.
 
 ## 10. Build and test
 
 ```
 python build.py --clean
 python tests\stub_selftest.py
+python tests\oep_dump_test.py
 ```
 
 The self-test compiles `tests\fixtures\hello.c` and `bare64.c`, protects them
 with the light/medium/max profiles, and expects hello to exit 0 and bare64 to
 exit 16. It also builds the .NET fixture and the `gate_test` / `clr_test`
-harnesses.
+harnesses. `oep_dump_test.py` protects hello with and without `--guard`,
+breaks at the OEP under a minimal debugger, and checks that the unguarded
+build still shows the decoy plaintext while the guarded one has every page
+under `PAGE_GUARD` and no plaintext left. The x86 `hello32.c` fixture is
+protected with `--integrity` and must exit 7 after the checkpoint's first
+tick; probe stub builds (`/DDE_TEST_FORCE_HARD`, `/DCP_TEST_PROBE`) check
+that a forced hard signal is refused at startup (`0xC0000002`) and that the
+x86 checkpoint loop ran (`0xC0DE0001`).
 
 ## 11. Refactor notes
 

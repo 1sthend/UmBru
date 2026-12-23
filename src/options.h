@@ -2,6 +2,8 @@
 
 #include <string>
 
+#include "option_defaults.h"
+
 struct Options {
     std::string input;
     std::string output;
@@ -10,7 +12,7 @@ struct Options {
     bool resource_tree = false;
     bool private_iat = false;
     bool lzma = false;
-    int decoys = 8;
+    int decoys = OPTION_DEFAULT_DECOYS;
     std::string seed;
     bool have_seed = false;
     std::string stub;
@@ -20,11 +22,12 @@ struct Options {
     unsigned stub_tls_entry = 0;
     bool have_stub_config = false;
     unsigned stub_config = 0;
-    std::string cfg_policy = "remap";
+    std::string cfg_policy = OPTION_DEFAULT_CFG_POLICY;
     bool allow_tls = false;
     bool integrity = false;
     bool korean_gate = false;
     bool log_only = false;
+    bool enterprise = false;
     int fake_sections = 0;
     bool guard = false;
     bool keep_crt = false;

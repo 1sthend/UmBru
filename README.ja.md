@@ -4,7 +4,7 @@ Umbra 保護ツールキット: Umbra 第一段階保護パイプラインを駆
 
 [한국어](README.md) | [English](README.en.md) | [日本語](README.ja.md) | [中文](README.zh.md)
 
-`umbra.exe` は保護オプションを解析し、`tools\pipeline.py` をサブプロセスとして実行します。パイプラインは PE ツール群と `stub\` のフリースタンディングスタブを統括します。`dropper.exe` はペイロード実行ファイルを埋め込み、`%TEMP%` に展開して実行します。
+`umbra.exe` は保護オプションを解析し、`tools\pipeline.py` をサブプロセスとして実行します。パイプラインは PE ツール群と `stub\` のフリースタンディングスタブを統括します。`dropper.exe` はペイロード実行ファイルを埋め込み、メモリにマップして子プロセスのイメージとして実行します。
 
 ## 構成
 
@@ -36,7 +36,7 @@ Release (`cl /O2 /DNDEBUG`) ですべてをビルドします:
 - `build\umbra.exe` - CLI (`src\*.cpp` から `dropper.cpp` を除く)
 - `build\stub\x64\stub.bin` + `stub_meta.txt`
 - `build\stub\x86\stub.bin` + `stub_meta.txt`
-- `build\dropper.exe` - `tools\make_payload.py` が生成した XOR エンコード
+- `build\dropper.exe` - `tools\make_payload.py` が生成した ChaCha20 暗号化
   C 配列ペイロードを埋め込んだドロッパー (ペイロード: `build\umbra.exe`
   または `--payload PATH`)
 
@@ -48,26 +48,35 @@ Release (`cl /O2 /DNDEBUG`) ですべてをビルドします:
 umbra.exe input.exe output.exe [options]
 ```
 
+<!-- options:begin -->
 | オプション | 意味 |
 |---|---|
 | `--import-protect` | インポートテーブルを保護 (NXIT) |
-| `--resource-protect` / `--resource-tree` | リソース / リソースツリー全体を保護 (NXRS) |
+| `--resource-protect` | リソースを保護 (NXRS) |
+| `--resource-tree` | リソースツリー全体を保護 (NXRS、--resource-protect を含む) |
 | `--private-iat` | スロットごとのキーを持つプライベート IAT を構築 |
 | `--lzma` | デコイセクションのペイロードを LZMA 圧縮 |
 | `--decoys N` | デコイセクション数 (既定 8) |
 | `--seed HEX` | マスターキー、16 進 1..64 桁 (既定はランダム) |
 | `--stub PATH` | スタブブロブ (既定 `build\stub\<arch>\stub.bin`) |
-| `--stub-entry HEX` / `--stub-tls-entry HEX` | スタブ / TLS エントリオフセット |
+| `--stub-entry HEX` | スタブエントリオフセット |
+| `--stub-tls-entry HEX` | TLS エントリオフセット (--allow-tls を含む) |
+| `--stub-config HEX` | スタブ設定ビット (bit0 = 強制、bit1 = リージョンゲート、bit2 = NXIC 必須、bit3 = ガード必須) |
 | `--cfg-policy POLICY` | ガード CFG ポリシー: `remap`、`preserve`、`strict` |
 | `--allow-tls` | TLS コールバックチェーンを許可 |
 | `--integrity` | NXIC 整合性テーブルを構築 |
 | `--korean-gate` | 韓国以外での実行を拒否 (リージョンゲート) |
 | `--log-only` | 動的チェックをログのみに維持 (既定: 強制) |
+| `--enterprise` | エンタープライズ向けプロファイル: 署名/VDI/EDR 配備向けに動的チェックをログのみに (`--log-only` を含む) |
 | `--fake-sections N` | 偽セクションを N 個追加 |
-| `--guard` | デコイセクションに `PAGE_GUARD` + VEH を設定 |
-| `--keep-crt` / `--scrub-delay` | CRT インポート記述子を保持 / delay-load 記述子を整理 |
-| `--analyze` / `--verbose` / `--dry-run` | 入力を解析 / 各ステップを表示 / コマンドと JSON サマリを表示 |
+| `--guard` | デコイ・OEP・IAT ページに `PAGE_GUARD` + VEH を設定 |
+| `--keep-crt` | CRT インポート記述子を保持 |
+| `--scrub-delay` | delay-load 記述子を整理 |
+| `--analyze` | 入力を解析 |
+| `--verbose` | 各ステップを表示 |
+| `--dry-run` | コマンドと JSON サマリを表示 |
 | `--help` | ヘルプを表示 |
+<!-- options:end -->
 
 例:
 

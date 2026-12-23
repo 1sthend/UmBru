@@ -8,7 +8,10 @@ import subprocess
 import sys
 import tempfile
 
-MASK32 = 0xFFFFFFFF
+import pe_common
+from pe_common import (MASK32, PE, Import, PeError, ProtectError, align,
+                       strip_iat_relocs, u16, u32, u64, update_checksum)
+
 PIAT_MAGIC = b"PIAT"
 PIAT_VERSION = 1
 SECTION_NAME = b".piat"
@@ -26,30 +29,6 @@ DEFAULT_TEST_SEED = 0x12345678
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-class PeError(Exception):
-    pass
-
-
-class ProtectError(Exception):
-    pass
-
-
-def u16(d, o):
-    return struct.unpack_from("<H", d, o)[0]
-
-
-def u32(d, o):
-    return struct.unpack_from("<I", d, o)[0]
-
-
-def u64(d, o):
-    return struct.unpack_from("<Q", d, o)[0]
-
-
-def align(v, a):
-    return (v + a - 1) & ~(a - 1)
-
-
 def mix32(seed, rva):
     
     x = (seed ^ ((rva * 0x9E3779B1) & MASK32)) & MASK32
@@ -65,181 +44,10 @@ def mix32(seed, rva):
 
 
 
-class PE:
-    def __init__(self, data):
-        self.data = data
-        if len(data) < 0x40:
-            raise PeError("file too small")
-        e = u32(data, 0x3C)
-        if e + 24 > len(data) or bytes(data[e:e + 4]) != b"PE\0\0":
-            raise PeError("bad PE signature")
-        self.e = e
-        self.nsec = u16(data, e + 6)
-        self.opt_size = u16(data, e + 20)
-        self.opt = e + 24
-        magic = u16(data, self.opt)
-        if magic == 0x10B:
-            self.pe32p = False
-        elif magic == 0x20B:
-            self.pe32p = True
-        else:
-            raise PeError("unknown optional-header magic 0x%x" % magic)
-        self.ptr = 8 if self.pe32p else 4
-        self.image_base = u64(data, self.opt + 24) if self.pe32p else u32(data, self.opt + 24)
-        self.entry = u32(data, self.opt + 16)
-        self.sa = u32(data, self.opt + 32)
-        self.fa = u32(data, self.opt + 36)
-        self.size_of_image = u32(data, self.opt + 56)
-        self.size_of_headers = u32(data, self.opt + 60)
-        self.ndirs = u32(data, self.opt + (108 if self.pe32p else 92))
-        self.dd = self.opt + (112 if self.pe32p else 96)
-        self.sec = self.opt + self.opt_size
-        self.sections = []
-        for i in range(self.nsec):
-            o = self.sec + 40 * i
-            name = bytes(data[o:o + 8]).rstrip(b"\0")
-            vs, va, rs, rp = struct.unpack_from("<IIII", data, o + 8)
-            self.sections.append(dict(hdr=o, name=name, vsize=vs, va=va,
-                                      rawsize=rs, rawptr=rp,
-                                      chars=u32(data, o + 36)))
-
-    def dir(self, i):
-        if i >= self.ndirs:
-            return 0, 0
-        return struct.unpack_from("<II", self.data, self.dd + 8 * i)
-
-    def set_dir(self, i, rva, size):
-        if i >= self.ndirs:
-            return
-        struct.pack_into("<II", self.data, self.dd + 8 * i, rva, size)
-
-    def rva_to_off(self, rva, size=1):
-        if rva < self.size_of_headers and rva + size <= self.size_of_headers:
-            return rva
-        for s in self.sections:
-            if s["va"] <= rva and rva + size <= s["va"] + s["rawsize"]:
-                return s["rawptr"] + (rva - s["va"])
-        raise PeError("RVA 0x%x (+0x%x) is not mapped to file data" % (rva, size))
-
-    def cstr(self, rva):
-        off = self.rva_to_off(rva)
-        end = self.data.find(b"\0", off)
-        if end < 0:
-            raise PeError("unterminated string at RVA 0x%x" % rva)
-        return bytes(self.data[off:end]).decode("latin-1")
-
-    def read_ptr(self, rva):
-        off = self.rva_to_off(rva, self.ptr)
-        return int.from_bytes(self.data[off:off + self.ptr], "little")
-
-    def ptr_mask(self):
-        return (1 << (8 * self.ptr)) - 1
-
-
-
-
-
-
-class Import:
-    __slots__ = ("dll", "func", "ordinal", "slot_rva", "delay")
-
-    def __init__(self, dll, func, ordinal, slot_rva, delay=False):
-        self.dll = dll
-        self.func = func
-        self.ordinal = ordinal
-        self.slot_rva = slot_rva
-        self.delay = delay
-
-
-def _thunk_name(pe, thunk):
-    if pe.pe32p:
-        if thunk & 0x8000000000000000:
-            return None, thunk & 0xFFFF
-        hint_rva = thunk & 0x7FFFFFFFFFFFFFFF
-    else:
-        if thunk & 0x80000000:
-            return None, thunk & 0xFFFF
-        hint_rva = thunk & 0x7FFFFFFF
-    return pe.cstr(hint_rva + 2), None
-
-
 def parse_imports(pe):
-    
-    d = pe.data
-    imports = []
-    slots = {}
-
-    def add(dll, func, ordinal, slot, delay=False):
-        if slot in slots:
-            return
-        slots[slot] = pe.read_ptr(slot)
-        imports.append(Import(dll, func, ordinal, slot, delay))
-
-    rva, _ = pe.dir(1)
-    if rva:
-        off = pe.rva_to_off(rva, 20)
-        for i in range(4096):
-            o = off + 20 * i
-            oft, ts, chain, name_rva, ft = struct.unpack_from("<IIIII", d, o)
-            if not (oft or ts or chain or name_rva or ft):
-                break
-            if not name_rva or not ft:
-                raise PeError("import descriptor %d lacks name/FirstThunk" % i)
-            if oft == 0 and ts != 0:
-                raise ProtectError("bound imports without OriginalFirstThunk")
-            dll = pe.cstr(name_rva)
-            ilt = oft or ft
-            for j in range(0x10000):
-                thunk = pe.read_ptr(ilt + j * pe.ptr)
-                if thunk == 0:
-                    break
-                func, ordinal = _thunk_name(pe, thunk)
-                add(dll, func, ordinal, ft + j * pe.ptr)
-        else:
-            raise PeError("too many import descriptors")
-
-    rva, _ = pe.dir(13)
-    if rva:
-        off = pe.rva_to_off(rva, 32)
-        for i in range(4096):
-            o = off + 32 * i
-            (attrs, name_f, hmod_f, iat_f, int_f,
-             bound_f, unload_f, ts) = struct.unpack_from("<8I", d, o)
-            if not (attrs or name_f or hmod_f or iat_f or int_f or
-                    bound_f or unload_f or ts):
-                break
-            base = 0 if (attrs & 1) else pe.image_base
-
-            def cv(v, base=base):
-                if v == 0:
-                    return 0
-                if base:
-                    if v < base:
-                        raise PeError("delay descriptor VA below image base")
-                    return v - base
-                return v
-
-            name_rva = cv(name_f)
-            iat_rva = cv(iat_f)
-            int_rva = cv(int_f)
-            if not name_rva or not iat_rva:
-                raise PeError("delay import descriptor %d lacks name/IAT" % i)
-            dll = pe.cstr(name_rva)
-            
-            
-            if not int_rva:
-                i += 1
-                continue
-            for j in range(0x10000):
-                thunk = pe.read_ptr(int_rva + j * pe.ptr)
-                if thunk == 0:
-                    break
-                func, ordinal = _thunk_name(pe, thunk)
-                add(dll, func, ordinal, iat_rva + j * pe.ptr, delay=True)
-        else:
-            raise PeError("too many delay import descriptors")
-
-    return imports, slots
+    r = pe_common.parse_imports(pe, delay_missing_int="skip",
+                                dedup_slots=True, check_conflicts=False)
+    return r["imports"], r["slots"]
 
 
 def reloc_targets(pe):
@@ -472,75 +280,9 @@ def merge_ranges(ranges):
     return out
 
 
-def strip_iat_relocs(pe, iat_rvas):
-    
-    data = pe.data
-    rva, size = pe.dir(5)
-    if not rva or not size:
-        return 0
-    off = pe.rva_to_off(rva, size)
-    out = bytearray()
-    pos = 0
-    removed = 0
-    while pos + 8 <= size:
-        page, bsize = struct.unpack_from("<II", data, off + pos)
-        if bsize < 8 or pos + bsize > size:
-            break
-        entries = []
-        for j in range((bsize - 8) // 2):
-            ent = struct.unpack_from("<H", data, off + pos + 8 + 2 * j)[0]
-            typ, delta = ent >> 12, ent & 0xFFF
-            if typ in (3, 10) and (page + delta) in iat_rvas:
-                removed += 1
-                continue
-            entries.append(ent)
-        if entries:
-            out += struct.pack("<II", page, 8 + 2 * len(entries))
-            out += b"".join(struct.pack("<H", e) for e in entries)
-        pos += bsize
-    if removed:
-        data[off:off + size] = bytes(out) + b"\0" * (size - len(out))
-        pe.set_dir(5, rva, len(out))
-    return removed
-
-
 def append_section(pe, name, payload, chars):
-    data = pe.data
-    if any(s["name"] == name for s in pe.sections):
-        raise ProtectError("section %r already exists" % name)
-    hdr = pe.sec + 40 * pe.nsec
-    first_raw = min((s["rawptr"] for s in pe.sections if s["rawptr"]),
-                    default=pe.size_of_headers)
-    if hdr + 40 > pe.size_of_headers or hdr + 40 > first_raw:
-        raise ProtectError("no room in the headers for a new section")
-    raw = align(len(data), pe.fa)
-    top = max([pe.size_of_image] +
-              [s["va"] + max(s["vsize"], s["rawsize"]) for s in pe.sections])
-    va = align(top, pe.sa)
-    data.extend(b"\0" * (raw - len(data)))
-    struct.pack_into("<8sIIIIIIHHI", data, hdr, name.ljust(8, b"\0"),
-                     len(payload), va, len(payload), raw, 0, 0, 0, 0, chars)
-    data.extend(payload)
-    data.extend(b"\0" * (align(len(data), pe.fa) - len(data)))
-    struct.pack_into("<H", data, pe.e + 6, pe.nsec + 1)
-    struct.pack_into("<I", data, pe.opt + 56, align(va + len(payload), pe.sa))
-    pe.sections.append(dict(hdr=hdr, name=name, vsize=len(payload), va=va,
-                            rawsize=len(payload), rawptr=raw, chars=chars))
-    return va
-
-
-def update_checksum(pe):
-    data = pe.data
-    off = pe.opt + 64
-    struct.pack_into("<I", data, off, 0)
-    total = 0
-    for i in range(0, len(data) - 1, 2):
-        total += data[i] | (data[i + 1] << 8)
-        total = (total & 0xFFFF) + (total >> 16)
-    if len(data) & 1:
-        total += data[-1]
-    total = (total & 0xFFFF) + (total >> 16)
-    struct.pack_into("<I", data, off, (total + len(data)) & MASK32)
+    return pe_common.append_section(pe, name, payload, chars,
+                                    align_raw=False, track=True)
 
 
 def extend_guard_cf(pe, payload, section_va, add_rvas):

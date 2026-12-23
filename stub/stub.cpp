@@ -35,8 +35,18 @@
 #include "pcs.h"
 #include "region_check.h"
 #include "guard_lock.h"
+#include "freestanding.h"
 #include "umbra_crypto.h"
 #include "fp.h"
+
+using fs::FNV_OFFSET;
+using fs::FNV_PRIME;
+using fs::fnv_step;
+using fs::hash_name;
+using fs::hash_wide_n;
+using fs::find_export_hash;
+using fs::find_export_ordinal;
+using fs::find_loaded_module_hash;
 
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -58,11 +68,17 @@ bool lzma_decode_table(const u8 *src, u32 src_size, u8 *dst, u32 dst_size);
 #define STUB_REGION_SLOT 0x418    
 #define STUB_GUARD_SLOT 0x41C      
 #define STUB_GUARD_SIZE_SLOT 0x420  
-#define STUB_MARKER_SLOT 0x424  
+#define STUB_MARKER_SLOT 0x424
+#define STUB_GUARD2_SLOT 0x428
+#define STUB_GUARD2_SIZE_SLOT 0x42C
+#define STUB_GUARD3_SLOT 0x430
+#define STUB_GUARD3_SIZE_SLOT 0x434
+#define STUB_GUARD_MASK_SLOT 0x438
+#define STUB_OEP_MAC_SLOT 0x43C
 #define STUB_CONFIG_REGION_REFUSE (1u << 1)
+#define STUB_CONFIG_INTEGRITY (1u << 2)
+#define STUB_CONFIG_GUARD (1u << 3)
 
-#define FNV_OFFSET 0x811C9DC5u
-#define FNV_PRIME 0x01000193u
 #define FNV_SALT_TAG 0x51F70001u
 #define NXIT_VERSION 1
 #define NXRS_VERSION 1
@@ -88,7 +104,6 @@ typedef struct {
 	u32 dll_hash;   
 	u32 func_hash;  
 	u32 iat_rva;
-	u32 key;
 } NXIT_RECORD;
 
 typedef struct {
@@ -112,36 +127,7 @@ typedef struct {
  
  
 
-static u32 fnv_step(u32 h, u8 c)
-{
-	if (c >= 'A' && c <= 'Z')
-		c = (u8)(c + 32);
-	return (h ^ c) * FNV_PRIME;
-}
-
- 
-static u32 hash_name(const char *s)
-{
-	u32 h = FNV_OFFSET;
-	while (*s)
-		h = fnv_step(h, (u8)*s++);
-	return h;
-}
-
- 
-static u32 hash_wide_n(const wchar_t *w, u32 n)
-{
-	u32 h = FNV_OFFSET;
-	for (u32 i = 0; i < n; i++) {
-		wchar_t c = w[i];
-		if (c > 0xFF)
-			c = '?';
-		h = fnv_step(h, (u8)c);
-	}
-	return h;
-}
-
-  
+   
 static u32 mix32(u32 seed, u32 rva)
 {
 	u32 x = seed ^ (rva * 0x9E3779B1u);
@@ -179,23 +165,45 @@ static u32 key_derive32(const u8 key[32], const char *label, u32 label_len)
 	       ((u32)mac[3] << 24);
 }
 
-static u32 key_seed32(const u8 key[32])
+static u32 key_derive32_idx(const u8 key[32], const char *label,
+                            u32 label_len, u32 index)
 {
-	return (u32)key[0] | ((u32)key[1] << 8) | ((u32)key[2] << 16) |
-	       ((u32)key[3] << 24);
+	u8 msg[16];
+	for (u32 i = 0; i < label_len; i++)
+		msg[i] = (u8)label[i];
+	msg[label_len] = (u8)index;
+	msg[label_len + 1] = (u8)(index >> 8);
+	msg[label_len + 2] = (u8)(index >> 16);
+	msg[label_len + 3] = (u8)(index >> 24);
+	u8 mac[32];
+	ucrypto::hmac_sha256(key, 32, msg, label_len + 4, mac);
+	u32 value = (u32)mac[0] | ((u32)mac[1] << 8) | ((u32)mac[2] << 16) |
+	            ((u32)mac[3] << 24);
+	for (u32 i = 0; i < 32; i++)
+		mac[i] = 0;
+	return value;
 }
 
   
 #define SLOT_BLOCK_START 0x3F8
-#define SLOT_BLOCK_END 0x440
-#define SLOT_WORDS ((SLOT_BLOCK_END - SLOT_BLOCK_START) / 4)
+#define SLOT_DATA_END 0x440
+#define SLOT_BLOCK_END 0x460
+#define SLOT_DATA_WORDS ((SLOT_DATA_END - SLOT_BLOCK_START) / 4)
+#define SLOT_TAG_WORDS ((SLOT_BLOCK_END - SLOT_DATA_END) / 4)
+#define SLOT_WORDS (SLOT_DATA_WORDS + SLOT_TAG_WORDS)
 #define SLOT_KEY_BYTES 128
 
 typedef struct {
-	u32 w[SLOT_WORDS];
+	u32 w[SLOT_DATA_WORDS];
 } SLOT_SET;
 
+typedef struct {
+	u8 k[32];
+} MASTER_KEY;
+
 static const u8 SLOT_KEY_LABEL[] = "UMBRA-SLOT-v2";
+static const u8 SLOT_MAC_LABEL[] = "UMBRA-SLOT-MAC-v1";
+static const u8 MASTER_LABEL[] = "UMBRA-STUB-MASTER-v1";
 static const u8 SLOT_NONCE[12] = { 'S','L','O','T','B','L','O','C','K',0,0,1 };
 
   
@@ -208,18 +216,62 @@ static void slot_key(const u8 *stub, u8 out[32])
 	ctx.final(out);
 }
 
+static void derive_master(const u8 slot_key_bytes[32], MASTER_KEY *out)
+{
+	ucrypto::hmac_sha256(slot_key_bytes, 32, MASTER_LABEL,
+	                     sizeof(MASTER_LABEL) - 1, out->k);
+}
+
+static void slot_mac(const u8 slot_key_bytes[32], const u32 *words, u8 out[32])
+{
+	u8 key[32];
+	ucrypto::hmac_sha256(slot_key_bytes, 32, SLOT_MAC_LABEL,
+	                     sizeof(SLOT_MAC_LABEL) - 1, key);
+	u8 msg[SLOT_DATA_WORDS * 4];
+	for (u32 i = 0; i < SLOT_DATA_WORDS; i++) {
+		u32 v = words[i];
+		msg[4 * i] = (u8)v;
+		msg[4 * i + 1] = (u8)(v >> 8);
+		msg[4 * i + 2] = (u8)(v >> 16);
+		msg[4 * i + 3] = (u8)(v >> 24);
+	}
+	ucrypto::hmac_sha256(key, 32, msg, sizeof(msg), out);
+	for (u32 i = 0; i < 32; i++)
+		key[i] = 0;
+}
+
   
-static void slots_decode(const u8 *stub, SLOT_SET *out)
+static bool slots_decode(const u8 *stub, SLOT_SET *out)
 {
 	u8 key[32];
 	slot_key(stub, key);
 	ucrypto::ChaCha20 stream;
 	stream.init(key, SLOT_NONCE, 0);
 	const u32 *src = (const u32 *)(stub + SLOT_BLOCK_START);
+	u32 words[SLOT_WORDS];
 	for (u32 i = 0; i < SLOT_WORDS; i++)
-		out->w[i] = src[i] ^ stream.next32();
-	for (u32 i = 0; i < 32; i++)
+		words[i] = src[i] ^ stream.next32();
+	u8 tag[32];
+	slot_mac(key, words, tag);
+	u8 stored[32];
+	for (u32 i = 0; i < SLOT_TAG_WORDS; i++) {
+		u32 v = words[SLOT_DATA_WORDS + i];
+		stored[4 * i] = (u8)v;
+		stored[4 * i + 1] = (u8)(v >> 8);
+		stored[4 * i + 2] = (u8)(v >> 16);
+		stored[4 * i + 3] = (u8)(v >> 24);
+	}
+	bool ok = ucrypto::tag_equal(tag, stored) != 0;
+	for (u32 i = 0; i < SLOT_DATA_WORDS; i++)
+		out->w[i] = ok ? words[i] : 0;
+	for (u32 i = 0; i < SLOT_WORDS; i++)
+		words[i] = 0;
+	for (u32 i = 0; i < 32; i++) {
 		key[i] = 0;
+		tag[i] = 0;
+		stored[i] = 0;
+	}
+	return ok;
 }
 
 static u32 slot_get(const SLOT_SET *s, u32 off)
@@ -232,179 +284,84 @@ static void slot_set(SLOT_SET *s, u32 off, u32 value)
 	s->w[(off - SLOT_BLOCK_START) >> 2] = value;
 }
 
- 
- 
- 
+#define SLOT_ENTRY_LEGACY 0
+#define SLOT_ENTRY_OK 1
+#define SLOT_ENTRY_BAD 2
 
- 
-static void *find_loaded_module_hash(u32 want)
+static u32 oep_mask(const u8 key[32])
 {
-#if IS64
-	u8 *peb = (u8 *)__readgsqword(0x60);
-	u8 *ldr = *(u8 **)(peb + 0x18);
-	u8 *head = ldr + 0x10;
-#else
-	u8 *peb = (u8 *)__readfsdword(0x30);
-	u8 *ldr = *(u8 **)(peb + 0x0C);
-	u8 *head = ldr + 0x0C;
-#endif
-	u8 *cur = *(u8 **)head;
-	while (cur && cur != head) {
-#if IS64
-		u8 *base = *(u8 **)(cur + 0x30);
-		u16 len = *(u16 *)(cur + 0x58);
-		wchar_t *buf = *(wchar_t **)(cur + 0x60);
-#else
-		u8 *base = *(u8 **)(cur + 0x18);
-		u16 len = *(u16 *)(cur + 0x2C);
-		wchar_t *buf = *(wchar_t **)(cur + 0x30);
-#endif
-		if (base && len >= 2 && buf && hash_wide_n(buf, len / 2) == want)
-			return base;
-		cur = *(u8 **)cur;
-	}
-	return 0;
+	return key_derive32(key, "UMBRA-OEP-MASK", 14);
 }
 
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth);
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth);
+static u32 oep_mac(const u8 key[32], u32 encoded)
+{
+	u8 msg[8] = { 'O','E','P','1',
+	              (u8)encoded, (u8)(encoded >> 8),
+	              (u8)(encoded >> 16), (u8)(encoded >> 24) };
+	u8 mac[32];
+	ucrypto::hmac_sha256(key, 32, msg, 8, mac);
+	u32 value = (u32)mac[0] | ((u32)mac[1] << 8) | ((u32)mac[2] << 16) |
+	            ((u32)mac[3] << 24);
+	for (u32 i = 0; i < 32; i++)
+		mac[i] = 0;
+	return value;
+}
 
+static u32 slot_entry_rva(const u8 *stub, u8 *image, const SLOT_SET *slots,
+                          u32 size_of_image, u32 *state)
+{
+	u32 encoded = slot_get(slots, STUB_ENTRY_OFFSET);
+	u32 tag = slot_get(slots, STUB_OEP_MAC_SLOT);
+	if (!encoded && !tag) {
+		*state = SLOT_ENTRY_LEGACY;
+		return 0;
+	}
+	u8 key[32];
+	slot_key(stub, key);
+	u32 want = oep_mac(key, encoded);
+	u32 mask = oep_mask(key);
+	for (u32 i = 0; i < 32; i++)
+		key[i] = 0;
+	if ((want ^ tag) != 0) {
+		*state = SLOT_ENTRY_BAD;
+		return 0;
+	}
+	u32 rva = (u32)(stub - image) + (encoded ^ mask);
+	if (rva >= size_of_image) {
+		*state = SLOT_ENTRY_BAD;
+		return 0;
+	}
+	*state = SLOT_ENTRY_OK;
+	return rva;
+}
+
+ 
+ 
+ 
+
+ 
 #if IS64
-#define EXPORT_DIR_OFF 0x88  
-#define RESOURCE_DIR_OFF 112  
+#define RESOURCE_DIR_OFF 112
 #else
-#define EXPORT_DIR_OFF 0x78  
-#define RESOURCE_DIR_OFF 96  
+#define RESOURCE_DIR_OFF 96
 #endif
 
- 
- 
- 
 static void *find_export_any_loaded(u32 want, tLoadLibraryA load)
 {
-#if IS64
-	u8 *peb = (u8 *)__readgsqword(0x60);
-	u8 *ldr = *(u8 **)(peb + 0x18);
-	u8 *head = ldr + 0x10;
-#else
-	u8 *peb = (u8 *)__readfsdword(0x30);
-	u8 *ldr = *(u8 **)(peb + 0x0C);
-	u8 *head = ldr + 0x0C;
-#endif
-	u8 *cur = *(u8 **)head;
+	u8 *head = fs::peb_ldr_head();
+	u8 *cur = fs::ldr_entry_next(head);
 	while (cur && cur != head) {
-#if IS64
-		u8 *base = *(u8 **)(cur + 0x30);
-#else
-		u8 *base = *(u8 **)(cur + 0x18);
-#endif
+		u8 *base = fs::ldr_entry_base(cur);
 		if (base) {
 			void *fn = find_export_hash(base, want, load, 0);
 			if (fn)
 				return fn;
 		}
-		cur = *(u8 **)cur;
+		cur = fs::ldr_entry_next(cur);
 	}
 	return 0;
 }
 
- 
-static u32 copy_component(char *dst, const char *src, u32 max)
-{
-	u32 n = 0;
-	while (src[n] && src[n] != '.' && n < max) {
-		dst[n] = src[n];
-		n++;
-	}
-	dst[n] = 0;
-	return n;
-}
-
-static void *resolve_forwarder(const char *fwd, tLoadLibraryA load, int depth)
-{
-	if (!fwd || depth >= 8)
-		return 0;
-	char dll[64];
-	u32 n = copy_component(dll, fwd, 63);
-	const char *fn = fwd + n;
-	if (*fn == '.')
-		fn++;
-	void *mod = find_loaded_module_hash(hash_name(dll));
-	if (!mod && load)
-		mod = load(dll);
-	if (!mod)
-		return 0;
-	if (*fn == '#') {
-		u32 ord = 0;
-		fn++;
-		while (*fn >= '0' && *fn <= '9')
-			ord = ord * 10 + (u32)(*fn++ - '0');
-		return find_export_ordinal(mod, ord, load, depth + 1);
-	}
-	return find_export_hash(mod, hash_name(fn), load, depth + 1);
-}
-
- 
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nnames = *(u32 *)(exp + 0x18);
-	u32 names = *(u32 *)(exp + 0x20);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	u32 ords = *(u32 *)(exp + 0x24);
-	for (u32 i = 0; i < nnames; i++) {
-		const char *nm = (const char *)(m + *(u32 *)(m + names + 4 * i));
-		 
-		if ((hash_name(nm) & 0x7FFFFFFFu) != (want & 0x7FFFFFFFu))
-			continue;
-		u32 rva = *(u32 *)(m + funcs + 4 * (u32)*(u16 *)(m + ords + 2 * i));
-		if (rva >= exp_rva && rva < exp_rva + exp_size)
-			return resolve_forwarder((const char *)(m + rva), load, depth);
-		return m + rva;
-	}
-	return 0;
-}
-
- 
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nfuncs = *(u32 *)(exp + 0x14);
-	u32 base = *(u32 *)(exp + 0x10);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	if (ord < base || ord - base >= nfuncs)
-		return 0;
-	u32 rva = *(u32 *)(m + funcs + 4 * (ord - base));
-	if (!rva)
-		return 0;
-	if (rva >= exp_rva && rva < exp_rva + exp_size)
-		return resolve_forwarder((const char *)(m + rva), load, depth);
-	return m + rva;
-}
-
- 
- 
- 
-
- 
- 
- 
 static void *resolve_name(void *module, tLoadLibraryA load, const char *name)
 {
 	return find_export_hash(module, hash_name(name), load, 0);
@@ -448,19 +405,51 @@ extern "C" void *as_find_module(u32 dll_hash)
  
 static const u8 NXIT_POOL_NONCE[12] = { 'N','X','I','T','-','P','O','O','L',0,0,0 };
 
+/* The DLL-name pool is rescanned for every unresolved import.  Decrypt it
+ * once per resolve_imports() pass and reuse the plaintext instead of
+ * re-running the ChaCha20 stream from counter 0 each time. */
+typedef struct {
+	u8 data[512];
+	u32 size;
+	u32 ready;
+} POOL_CACHE;
+
 static void *load_dll_from_pool(const u8 *pool, u32 pool_size,
                                 const u8 key[32], u32 want,
-                                tLoadLibraryA load)
+                                tLoadLibraryA load, POOL_CACHE *cache)
 {
 	if (!load || !pool)
 		return 0;
+	u8 local[512];
+	const u8 *plain = 0;
+	int streaming = 0;
+	ucrypto::ChaCha20 stream;
+	if (pool_size <= sizeof(local)) {
+		if (cache) {
+			if (!cache->ready || cache->size != pool_size) {
+				ucrypto::ChaCha20 init;
+				init.init(key, NXIT_POOL_NONCE, 0);
+				for (u32 i = 0; i < pool_size; i++)
+					cache->data[i] = pool[i] ^ init.next_byte();
+				cache->size = pool_size;
+				cache->ready = 1;
+			}
+			plain = cache->data;
+		} else {
+			stream.init(key, NXIT_POOL_NONCE, 0);
+			for (u32 i = 0; i < pool_size; i++)
+				local[i] = pool[i] ^ stream.next_byte();
+			plain = local;
+		}
+	} else {
+		stream.init(key, NXIT_POOL_NONCE, 0);
+		streaming = 1;
+	}
 	char name[128];
 	u32 n = 0;
 	u32 h = FNV_OFFSET;
-	ucrypto::ChaCha20 stream;
-	stream.init(key, NXIT_POOL_NONCE, 0);
 	for (u32 i = 0; i < pool_size; i++) {
-		u8 c = pool[i] ^ stream.next_byte();
+		u8 c = streaming ? (pool[i] ^ stream.next_byte()) : plain[i];
 		if (c == 0) {
 			if (n && h == want) {
 				name[n] = 0;
@@ -491,12 +480,33 @@ static bool protect_iat_pages(u8 *image, u32 rva, u32 size, u32 prot, u32 *old, 
 	return vp(image + rva, size, prot, old) != 0;
 }
 
+/* IAT entries are scattered over a handful of pages; each page is switched
+ * to RW once and restored once instead of flipping protection around every
+ * single pointer. */
+typedef struct {
+	u32 page;
+	u32 size;
+	u32 old;
+} IAT_PAGE;
+
+#define IAT_PAGE_MAX 32
+
+static void iat_restore_pages(u8 *image, IAT_PAGE *pages, u32 *count,
+                              tVirtualProtect vp)
+{
+	for (u32 i = 0; i < *count; i++) {
+		u32 tmp = 0;
+		vp(image + pages[i].page, pages[i].size, pages[i].old, &tmp);
+	}
+	*count = 0;
+}
+
  
  
  
 static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
                             tVirtualProtect vp, tLoadLibraryA load,
-                            u32 seed_key)
+                            const MASTER_KEY *master)
 {
 	if (!table_rva)
 		return true;  
@@ -504,13 +514,23 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 	    size_of_image - table_rva < sizeof(NXIT_HEADER))
 		return false;
 	NXIT_HEADER *h = (NXIT_HEADER *)(image + table_rva);
+	u8 key[32];
+	for (u32 i = 0; i < 32; i++)
+		key[i] = h->key[i];
+	ucrypto::key_wrap(key, master->k, "NXIT-KEY");
 	u8 magic[4];
-	table_magic(h->key, "NXIT", 4, magic);
-	if (!magic_eq(h->magic, magic) || h->version != NXIT_VERSION)
+	table_magic(key, "NXIT", 4, magic);
+	if (!magic_eq(h->magic, magic) || h->version != NXIT_VERSION) {
+		for (u32 i = 0; i < 32; i++)
+			key[i] = 0;
 		return false;
+	}
 	u32 count = h->count;
-	if (count > 4096)
+	if (count > 4096) {
+		for (u32 i = 0; i < 32; i++)
+			key[i] = 0;
 		return false;
+	}
 	 
 	 
 	u64 pool_off = (u64)table_rva + sizeof(NXIT_HEADER) +
@@ -530,30 +550,33 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 			break;
 		}
 	}
-	if (pool_off > pool_end)
-		return false;
-	u32 pool_size = (u32)(pool_end - pool_off);
-	u32 salt = key_derive32(h->key, "NXIT-SALT", 9);
+	bool ok = pool_off <= pool_end;
+	u32 pool_size = ok ? (u32)(pool_end - pool_off) : 0;
+	u32 salt = key_derive32(key, "NXIT-SALT", 9);
 	NXIT_RECORD *rec = (NXIT_RECORD *)(h + 1);
 	u8 *pool = (u8 *)(rec + count);
+	POOL_CACHE pcache;
+	pcache.size = 0;
+	pcache.ready = 0;
+	IAT_PAGE pages[IAT_PAGE_MAX];
+	u32 page_count = 0;
+	int resolved = 0;
 	for (u32 i = 0; i < count; i++) {
-		u32 key = rec[i].key;
-		u32 iat = rec[i].iat_rva;
-		if (!key)
-			return false;
-		 
-		 
-		if (!iat || iat >= size_of_image || size_of_image - iat < sizeof(void *))
-			return false;
-		u32 dh = (rec[i].dll_hash ^ key) ^ salt;
-		u32 fh_raw = rec[i].func_hash ^ key;
+		u32 rkey = key_derive32_idx(key, "NXIT-REC", 8, i);
+		u32 iat = rec[i].iat_rva ^ rkey;
+		if (!iat || iat >= size_of_image ||
+		    size_of_image - iat < sizeof(void *))
+			goto done;
+		u32 dh = (rec[i].dll_hash ^ rkey) ^ salt;
+		u32 fh_raw = rec[i].func_hash ^ rkey;
 		u32 fh = (fh_raw & 0x80000000u) |
 		         ((fh_raw ^ salt) & 0x7FFFFFFFu);
 		void *mod = find_loaded_module_hash(dh);
 		if (!mod)
-			mod = load_dll_from_pool(pool, pool_size, h->key, dh, load);
+			mod = load_dll_from_pool(pool, pool_size, key, dh, load,
+			                         &pcache);
 		if (!mod)
-			return false;
+			goto done;
 		void *fn;
 		if (fh & 0x80000000u) {
 			fn = find_export_ordinal(mod, fh & 0xFFFFu, load, 0);
@@ -563,15 +586,36 @@ static bool resolve_imports(u8 *image, u32 table_rva, u32 size_of_image,
 				fn = find_export_any_loaded(fh, load);
 		}
 		if (!fn)
-			return false;
-		u32 old = 0;
-		if (!protect_iat_pages(image, iat, (u32)sizeof(void *), 0x04, &old, vp))  
-			return false;
+			goto done;
+		u32 page = iat & ~0xFFFu;
+		IAT_PAGE *slot = 0;
+		for (u32 p = 0; p < page_count; p++)
+			if (pages[p].page == page) {
+				slot = &pages[p];
+				break;
+			}
+		if (!slot) {
+			if (page_count == IAT_PAGE_MAX)
+				iat_restore_pages(image, pages, &page_count, vp);
+			slot = &pages[page_count];
+			slot->page = page;
+			slot->size = size_of_image - page;
+			if (slot->size > 0x1000)
+				slot->size = 0x1000;
+			slot->old = 0;
+			if (!protect_iat_pages(image, page, slot->size, 0x04,
+			                      &slot->old, vp))
+				goto done;
+			page_count++;
+		}
 		*(void **)(image + iat) = fn;
-		u32 tmp = 0;
-		protect_iat_pages(image, iat, (u32)sizeof(void *), old, &tmp, vp);
 	}
-	return true;
+	resolved = 1;
+done:
+	iat_restore_pages(image, pages, &page_count, vp);
+	for (u32 i = 0; i < 32; i++)
+		key[i] = 0;
+	return resolved != 0;
 }
 
  
@@ -666,18 +710,29 @@ static u32 find_live_resource(u8 *image, u32 nt, u32 size_of_image,
  
  
 static void decrypt_resources(u8 *image, u32 nt, u32 table_rva, u32 size_of_image,
-                              tVirtualProtect vp)
+                              tVirtualProtect vp, const MASTER_KEY *master)
 {
-	if (!table_rva || !vp || table_rva >= size_of_image)
+	if (!table_rva || !vp || table_rva >= size_of_image ||
+	    size_of_image - table_rva < sizeof(NXRS_HEADER))
 		return;
 	NXRS_HEADER *h = (NXRS_HEADER *)(image + table_rva);
+	u8 key[32];
+	for (u32 i = 0; i < 32; i++)
+		key[i] = h->key[i];
+	ucrypto::key_wrap(key, master->k, "NXRS-KEY");
 	u8 magic[4];
-	table_magic(h->key, "NXRS", 4, magic);
-	if (!magic_eq(h->magic, magic) || h->version != NXRS_VERSION)
+	table_magic(key, "NXRS", 4, magic);
+	if (!magic_eq(h->magic, magic) || h->version != NXRS_VERSION) {
+		for (u32 i = 0; i < 32; i++)
+			key[i] = 0;
 		return;
+	}
 	u32 count = h->count;
-	if (count > 4096)
+	if (count > 4096) {
+		for (u32 i = 0; i < 32; i++)
+			key[i] = 0;
 		return;
+	}
 	 
 	u32 rsrc_rva = *(u32 *)(image + nt + 24 + RESOURCE_DIR_OFF + 8 * 2);
 	NXRS_RECORD *rec = (NXRS_RECORD *)(h + 1);
@@ -700,18 +755,20 @@ static void decrypt_resources(u8 *image, u32 nt, u32 table_rva, u32 size_of_imag
 			 
 			continue;
 		}
-		u8 key[32];
-		leaf_key(h->key, rec[i].type, rec[i].name, rec[i].lang,
-		         rec[i].nonce, key);
+		u8 leaf_k[32];
+		leaf_key(key, rec[i].type, rec[i].name, rec[i].lang,
+		         rec[i].nonce, leaf_k);
 		u32 old = 0;
 		if (vp(image + rva, size, 0x04, &old)) {  
-			decrypt_blob(image + rva, size, key);
+			decrypt_blob(image + rva, size, leaf_k);
 			u32 tmp = 0;
 			vp(image + rva, size, old, &tmp);
 		}
 		for (u32 j = 0; j < 32; j++)
-			key[j] = 0;
+			leaf_k[j] = 0;
 	}
+	for (u32 i = 0; i < 32; i++)
+		key[i] = 0;
 }
 
  
@@ -803,19 +860,35 @@ static __declspec(noinline) void run_check(u32 id, EXT_CTX *e, de_signal *out)
 	out->weight = 0;
 	out->flags = 0;
 	if (id == EXT_CHK_ANTIDEBUG) {
-		int score = run_antidebug_checks(e->kernel32, e->ntdll);
+		/* Only the in-process checks (DRx, timing) run before the
+		 * payload entry point; the window/process/thread/handle
+		 * scans are deferred to the checkpoint thread. */
+		int score = run_antidebug_checks(e->kernel32, e->ntdll,
+		                                AD_PHASE_STARTUP, 0);
 		out->family = DE_FAM_ANTI_DEBUG;
 		out->weight = (u8)(score > 255 ? 255 : score);
 		if (score >= AD_THRESHOLD)
 			out->flags = DE_SIG_HARD;
+#ifdef DE_TEST_FORCE_HARD
+		/* Test builds only: pretend a DRx hit so the startup refusal
+		 * can be exercised on a clean machine. */
+		out->weight = AD_W_DEBUG_REGS;
+		out->flags = DE_SIG_HARD;
+#endif
 	} else if (id == EXT_CHK_ANTIVM) {
 		ANTI_VM_RESULT r;
 		zero_bytes(&r, sizeof(r));
 		anti_vm_u32 score = anti_vm_score(&r);
 		out->family = DE_FAM_ANTI_VM;
-		out->weight = (u8)(score > 255 ? 255 : score);
-		if (r.hard)
+		out->weight = r.whitelisted ? 0 : (u8)(score > 255 ? 255 : score);
+		if (r.hard && !r.whitelisted)
 			out->flags = DE_SIG_HARD;
+#ifdef DE_TEST_FORCE_HARD
+		/* Test builds only: a second hard family, because the decision
+		 * engine caps a lone family at DEGRADE (false-positive policy). */
+		out->weight = 30;
+		out->flags = DE_SIG_HARD;
+#endif
 	} else if (id == EXT_CHK_ANTIHOOK) {
 		AH_SIGNALS s;
 		zero_bytes(&s, sizeof(s));
@@ -836,16 +909,22 @@ static __declspec(noinline) void run_check(u32 id, EXT_CTX *e, de_signal *out)
 	} else if (id == EXT_CHK_INTEGRITY) {
 		int mismatches = integrity_check(&e->nxic);
 		out->family = DE_FAM_INTEGRITY;
-		if (mismatches > 0) {
+		if (mismatches < 0) {
+			/* Missing/invalid NXIC in a build that carries one: a hard
+			 * signal with the family cap as weight. */
+			out->weight = 10;
+			out->flags = DE_SIG_HARD;
+		} else if (mismatches > 0) {
 			out->weight = (u8)(mismatches > 5 ? 10 : mismatches * 2);
 			out->flags = DE_SIG_HARD;
 		}
 	}
 }
 
+
  
  
-static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
+static __declspec(noinline) u32 run_extended_layer(EXT_CTX *e)
 {
 	pcs::CheckDef defs[EXT_CHK_COUNT];
 	for (u32 i = 0; i < EXT_CHK_COUNT; i++) {
@@ -862,12 +941,21 @@ static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
 	pcs::Schedule sched;
 	u64 seed = __rdtsc() ^ ((u64)e->slots << 12) ^ (u64)e->image;
 	if (!pcs::build_schedule(defs, EXT_CHK_COUNT, scfg, seed, &sched))
-		return;
+		return 0;
 
 	de_config dcfg;
 	de_default_config(&dcfg);
 	u32 cfg = slot_get(e->slots, STUB_CONFIG_SLOT);
-	dcfg.log_only = (cfg & 1) ? 0 : 1;  
+	u32 enforce = cfg & 1;
+	dcfg.log_only = enforce ? 0 : 1;
+	/* Startup is an enforcement site too: with the hard floor at TERMINATE a
+	 * hard signal (debug registers, PEB/process anomalies, timing, image
+	 * integrity) is refused here instead of stopping at the inert DEGRADE
+	 * band.  Family caps and min_families still gate the score path, so a
+	 * single weak family can never terminate.  The band (not the hysteretic
+	 * applied level) is used because startup is a single sample. */
+	if (enforce)
+		dcfg.hard_floor = DE_RESP_TERMINATE;
 	de_engine eng;
 	de_init(&eng, &dcfg);
 
@@ -904,6 +992,7 @@ static __declspec(noinline) void run_extended_layer(EXT_CTX *e)
 	          ((u32)(last.applied & 0x3u) << 20) |
 	          ((u32)(last.hard & 0x1u) << 24);
 	slot_set(e->slots, STUB_DECISION_SLOT, rec);
+	return (enforce && last.band >= DE_RESP_TERMINATE) ? 1u : 0u;
 }
 
  
@@ -1012,7 +1101,14 @@ static tVirtualAlloc virtual_alloc_fn(void *kernel32, tLoadLibraryA load)
 }
 
 #define CP_INTERVAL 3000
-#define CP_DELAY 1200
+/* Short CLI payloads may exit before this expires; the deferred scans
+ * then never run, which is the price of keeping startup cheap. */
+#define CP_DELAY 200
+
+/* Guard self-check (VEH chain + handler bytes); the guard context lives
+ * further down, so the helpers are opaque here. */
+static int g_guard_required;
+static int guard_self_check(void);
 
 /* Checkpoint state lives on a private RW allocation, not in the stub's .bss:
  * the stub stays RX, so nothing has to be un-protected to fill it in. */
@@ -1025,9 +1121,12 @@ typedef struct {
 	u32 interval;
 	u32 tick;
 	u8 log_only;
+	AD_SCRATCH ad;
 } CP_STATE;
 
   
+static u32 guard_debug_weight(void);
+
 extern "C" __declspec(noinline) unsigned long __stdcall
 checkpoint_thread(void *param)
 {
@@ -1047,21 +1146,36 @@ checkpoint_thread(void *param)
 	de_engine eng;
 	de_init(&eng, &dcfg);
 	for (;;) {
-		de_signal sig[4];
+#ifdef CP_TEST_PROBE
+		/* Test builds only: the probe proves the checkpoint loop ran. */
+		if (cp->exit_fn)
+			cp->exit_fn(0xC0DE0001u);
+#endif
+		de_signal sig[5];
 		u32 n = 0;
 		int mismatches = integrity_check(&cp->nxic);
+		/* A removed or patched guard VEH is a hard signal: without it the
+		 * guarded pages would stay decrypted and unprotected. */
+		if (!guard_self_check()) {
+			if (!cp->log_only && cp->exit_fn)
+				cp->exit_fn(0xE0000002u);
+		}
 #ifdef CP_TEST_EXIT
 		if (mismatches && cp->exit_fn)
 			cp->exit_fn(0xE0000000u | (u32)(mismatches & 0xFF));
 #endif
 		zero_bytes(&sig[n], sizeof(sig[n]));
 		sig[n].family = DE_FAM_INTEGRITY;
-		if (mismatches > 0) {
+		if (mismatches < 0) {
+			sig[n].weight = 10;
+			sig[n].flags = DE_SIG_HARD;
+		} else if (mismatches > 0) {
 			sig[n].weight = (u8)(mismatches > 5 ? 10 : mismatches * 2);
 			sig[n].flags = DE_SIG_HARD;
 		}
 		n++;
-		int score = run_antidebug_checks(cp->kernel32, cp->ntdll);
+		int score = run_antidebug_checks(cp->kernel32, cp->ntdll,
+		                                 AD_PHASE_CHECKPOINT, &cp->ad);
 		zero_bytes(&sig[n], sizeof(sig[n]));
 		sig[n].family = DE_FAM_ANTI_DEBUG;
 		sig[n].weight = (u8)(score > 255 ? 255 : score);
@@ -1074,8 +1188,8 @@ checkpoint_thread(void *param)
 		anti_vm_u32 vm_score = anti_vm_score(&vm);
 		zero_bytes(&sig[n], sizeof(sig[n]));
 		sig[n].family = DE_FAM_ANTI_VM;
-		sig[n].weight = (u8)(vm_score > 255 ? 255 : vm_score);
-		if (vm.hard)
+		sig[n].weight = vm.whitelisted ? 0 : (u8)(vm_score > 255 ? 255 : vm_score);
+		if (vm.hard && !vm.whitelisted)
 			sig[n].flags = DE_SIG_HARD;
 		n++;
 		/* Deep anti-hook families rotate over ticks so one checkpoint
@@ -1095,6 +1209,14 @@ checkpoint_thread(void *param)
 		sig[n].family = DE_FAM_ANTI_HOOK;
 		sig[n].weight = (u8)(ahs.score > 255 ? 255 : ahs.score);
 		n++;
+		u32 guard_weight = guard_debug_weight();
+		zero_bytes(&sig[n], sizeof(sig[n]));
+		sig[n].family = DE_FAM_ANTI_DEBUG;
+		sig[n].id = 2;
+		sig[n].weight = (u8)(guard_weight > 255 ? 255 : guard_weight);
+		if (guard_weight)
+			sig[n].flags = DE_SIG_HARD;
+		n++;
 		de_sample_result r = de_step(&eng, sig, n);
 		if (!cp->log_only && r.applied >= DE_RESP_TERMINATE && cp->exit_fn)
 			cp->exit_fn(0xC0000002u);
@@ -1106,11 +1228,16 @@ checkpoint_thread(void *param)
 	}
 }
 
-static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
+static __declspec(noinline) void exit_with(void *kernel32, tLoadLibraryA load,
+                                           u32 code);
+static void fail_closed(void *kernel32, tLoadLibraryA load);
+
+static __declspec(noinline) u32 extended_layer(u8 *image, u32 nt,
                                                u16 section_count,
                                                u32 size_of_image,
                                                u8 *stub_anchor,
                                                SLOT_SET *slots,
+                                               const MASTER_KEY *master,
                                                void *kernel32,
                                                tLoadLibraryA load,
                                                tVirtualProtect vp)
@@ -1119,7 +1246,7 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 	u8 *stub_base = find_self_section(image, nt, section_count, stub_anchor,
 	                                  &stub_size);
 	if (!stub_base || !vp)
-		return;  
+		return 0;  
 	 
 	 
 	 
@@ -1134,48 +1261,35 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 	char ntdll_name[10] = { 'n','t','d','l','l','.','d','l','l',0 };
 	ext.ntdll = as_find_module(hash_name(ntdll_name));
 
+	u32 cfg = slot_get(slots, STUB_CONFIG_SLOT);
+	ext.nxic.required = (cfg & STUB_CONFIG_INTEGRITY) ? 1 : 0;
 	u32 nxic_rva = slot_get(slots, STUB_NXIC_SLOT);
+	int armed = 0;
 	if (nxic_rva && nxic_rva + NXIC_HEADER_SIZE <= size_of_image) {
 		NXIC_HEADER *nh = (NXIC_HEADER *)(image + nxic_rva);
-		u8 magic[4];
-		table_magic(nh->key, "NXIC", 4, magic);
-		if (magic_eq(nh->magic, magic) &&
-		    nh->count <= 4096 &&
+		if (nh->count <= 4096 &&
 		    nxic_rva + NXIC_HEADER_SIZE + nh->count * NXIC_RECORD_SIZE <=
 		        size_of_image)
-			integrity_arm(&ext.nxic, image + nxic_rva,
-			              (u32)(NXIC_HEADER_SIZE +
-			                    nh->count * NXIC_RECORD_SIZE));
+			armed = integrity_arm(&ext.nxic, image + nxic_rva,
+			                      (u32)(NXIC_HEADER_SIZE +
+			                            nh->count * NXIC_RECORD_SIZE));
 	}
+	/* Fail closed: a build that carries NXIC must not silently lose it.
+	 * Enforce mode refuses to run; log-only keeps going and reports a
+	 * capped hard signal through the decision engine. */
+	if (ext.nxic.required && !armed && (cfg & 1))
+		exit_with(kernel32, load, 0xC0000002u);
 
 #ifdef UMBRA_PROFILE
 	ext.prof_out = prof_init(kernel32, load);
 	u64 prof_start = __rdtsc();
 #endif
-	run_extended_layer(&ext);
 
-	 
-	 
-	 
-	 
-	 
-#ifdef UMBRA_PROFILE
-	u64 prof_r0 = __rdtsc();
-#endif
-	u32 region = region_check();
-#ifdef UMBRA_PROFILE
-	prof_emit(ext.prof_out, "region_check", __rdtsc() - prof_r0);
-	prof_emit(ext.prof_out, "extended_total", __rdtsc() - prof_start);
-#endif
-#ifdef REGION_TEST_FORCE_NOT_KOREA
-	region = REGION_REC_VALID;
-#endif
-	slot_set(slots, STUB_REGION_SLOT, region);
 
-	 
-	 
-	 
-	 
+	/* The checkpoint thread carries the scans that are too expensive for
+	 * the startup path.  Create it before the startup layer: after
+	 * CP_DELAY its first deferred pass can then overlap the tail of
+	 * startup instead of waiting for the whole layer to finish. */
 	char ct_name[14] = { 'C','r','e','a','t','e','T','h','r','e','a','d',0 };
 	char sl_name[6] = { 'S','l','e','e','p',0 };
 	char gt_name[19] = { 'G','e','t','C','u','r','r','e','n','t','T','h','r',
@@ -1199,14 +1313,43 @@ static __declspec(noinline) void extended_layer(u8 *image, u32 nt,
 		cp->log_only = (slot_get(slots, STUB_CONFIG_SLOT) & 1) ? 0 : 1;
 		cp->nxic = ext.nxic;
 	}
-#if IS64
-	/* The checkpoint thread is x64-only.  On x86 the stub does not create
-	 * it, so the deferred re-checks (anti-VM and the ntdll/SSN pass of
-	 * anti-hook) are excluded there; the entry scan still runs the IAT
-	 * check and anti-debug on both architectures. */
+	/* The checkpoint is arch-neutral: CP_STATE lives on a private RW
+	 * allocation, and the thread entry is __stdcall, which is the native
+	 * thread ABI on x86 as well as the one ignored by x64.  The deferred
+	 * re-checks (anti-VM, deep anti-hook, integrity, anti-debug) therefore
+	 * run on both architectures. */
 	if (create_thread && get_tid && cp)
 		create_thread(0, 0, checkpoint_thread, cp, 0, 0);
+	u32 refuse = run_extended_layer(&ext);
+	if (refuse)
+		return refuse;
+
+	/* region_check queries the registry, environment and file system; the
+	 * result is only consumed when the region gate is enabled, so skip it
+	 * otherwise. */
+	u32 region = 0;
+#ifdef REGION_TEST_EXIT_WITH_RECORD
+	int want_region = 1;
+#else
+	int want_region = (cfg & STUB_CONFIG_REGION_REFUSE) != 0;
 #endif
+	if (want_region) {
+#ifdef UMBRA_PROFILE
+		u64 prof_r0 = __rdtsc();
+#endif
+		region = region_check();
+#ifdef UMBRA_PROFILE
+		prof_emit(ext.prof_out, "region_check", __rdtsc() - prof_r0);
+#endif
+#ifdef REGION_TEST_FORCE_NOT_KOREA
+		region = REGION_REC_VALID;
+#endif
+		slot_set(slots, STUB_REGION_SLOT, region);
+	}
+#ifdef UMBRA_PROFILE
+	prof_emit(ext.prof_out, "extended_total", __rdtsc() - prof_start);
+#endif
+	return 0;
 }
 
  
@@ -1331,12 +1474,28 @@ typedef struct {
 #define CTX_IP 0xB8
 #endif
 
+#define GUARD_MAX_REGIONS 3
+#define GUARD_HANDLER_BYTES 0x200
+#define GUARD_LINGER_MAX 256
+
+/* One guarded range.  Region 0 is the decoy section the packer encrypted
+ * ahead of time: it keeps its stored key word and is never armed for
+ * encryption by the stub.  Regions 1.. are real payload pages (OEP, IAT)
+ * that the stub encrypts itself at arm time, first word included, so the
+ * cipher key is not readable in a dump. */
 typedef struct {
-	u8 *base;       
-	u32 size;       
-	u32 data_size;  
-	u32 key;        
-	u32 page_count;
+	u8 *base;        
+	u32 size;        
+	u32 data_size;   
+	u32 key;         
+	u32 page_first;  
+	u32 page_count;  
+	u32 skip_first;  
+	u32 arm_encrypt; 
+} GUARD_REGION;
+
+typedef struct {
+	u32 region_count;
 	u32 tls_index;
 	tVirtualProtect vp;
 	tVirtualQuery vq;
@@ -1347,15 +1506,35 @@ typedef struct {
 	volatile long first_tid;    
 	volatile long multi;       
 	volatile long fault_seq;   
-	 
-	 
-	 
+	u8 *stub_base;
+	u32 stub_size;
+	volatile long foreign_faults;
+	volatile long hw_breakpoints;
+	void *veh_item;
+	u32 handler_hash;
+	u32 handler_off;
+	tExitFn exit_fn;
+	GUARD_REGION region[GUARD_MAX_REGIONS];
 	GUARD_PAGE page[GUARD_MAX_PAGES];
 } GUARD_CTX;
 
  
  
 static GUARD_CTX *g_guard;
+
+static u32 guard_debug_weight(void)
+{
+	GUARD_CTX *g = g_guard;
+	if (!g)
+		return 0;
+	long foreign = g->foreign_faults;
+	long hw = g->hw_breakpoints;
+	if (foreign > 4)
+		foreign = 4;
+	if (hw > 4)
+		hw = 4;
+	return (u32)(foreign * 3 + hw * 4);
+}
 
  
  
@@ -1382,17 +1561,40 @@ static size_t ctx_ip(u8 *ctx)
  
  
  
-static void guard_xor_page(GUARD_CTX *g, u8 *page)
+static GUARD_REGION *guard_region_of(GUARD_CTX *g, u32 pi)
 {
-	u32 off = (u32)(page - g->base);
-	if (off >= g->data_size)
+	for (u32 i = 0; i < g->region_count; i++) {
+		GUARD_REGION *r = &g->region[i];
+		if (pi >= r->page_first && pi < r->page_first + r->page_count)
+			return r;
+	}
+	return 0;
+}
+
+static u8 *guard_page_addr(GUARD_REGION *r, u32 pi)
+{
+	return r->base + ((size_t)(pi - r->page_first) << 12);
+}
+
+static u32 guard_pages(GUARD_CTX *g)
+{
+	u32 n = 0;
+	for (u32 i = 0; i < g->region_count; i++)
+		n += g->region[i].page_count;
+	return n;
+}
+
+static void guard_xor_page(GUARD_REGION *r, u8 *page)
+{
+	u32 off = (u32)(page - r->base);
+	if (off >= r->data_size)
 		return;
-	u32 n = g->data_size - off;
+	u32 n = r->data_size - off;
 	if (n > 0x1000)
 		n = 0x1000;
-	for (u32 j = off ? 0 : 4; j < n; j++) {
-		u32 i = off + j - 4;
-		u32 k = rol32(g->key, (int)(i + 1));
+	for (u32 j = (off || !r->skip_first) ? 0 : 4; j < n; j++) {
+		u32 i = off + j;
+		u32 k = rol32(r->key, (int)(i + 1));
 		page[j] ^= (u8)(k + i);
 	}
 }
@@ -1440,7 +1642,7 @@ static int guard_enter_page(GUARD_CTX *g, size_t tls, u32 pi)
 {
 	if (guard_phase(tls) == TLS_PHASE_KEPT) {
 		u32 old_page = guard_page_of(tls);
-		if (old_page < g->page_count && old_page != pi)
+		if (old_page < guard_pages(g) && old_page != pi)
 			gp_leave(&g->page[old_page]);
 		else if (old_page == pi)
 			return 1;
@@ -1466,15 +1668,22 @@ static void guard_restore_frame(GUARD_CTX *g, u32 depth, size_t stack)
 
 static int guard_contains(GUARD_CTX *g, u32 pi, size_t ip)
 {
-	u8 *page = g->base + ((size_t)pi << 12);
+	GUARD_REGION *r = guard_region_of(g, pi);
+	if (!r)
+		return 0;
+	u8 *page = guard_page_addr(r, pi);
 	return ip >= (size_t)page && ip < (size_t)page + 0x1000;
 }
 
 static u32 guard_page_index(GUARD_CTX *g, size_t addr, u8 **page)
 {
 	*page = (u8 *)(addr & ~(size_t)0xFFF);
-	u32 pi = (u32)((*page - g->base) >> 12);
-	return pi < g->page_count ? pi : ~0u;
+	for (u32 i = 0; i < g->region_count; i++) {
+		GUARD_REGION *r = &g->region[i];
+		if (*page >= r->base && *page < r->base + r->size)
+			return r->page_first + (u32)((*page - r->base) >> 12);
+	}
+	return ~0u;
 }
 
 static long guard_trap(GUARD_CTX *g, u8 *ctx, u32 pi, u32 depth,
@@ -1519,20 +1728,67 @@ static int guard_begin_fault(GUARD_CTX *g, size_t tls, u32 pi,
 	return claim;
 }
 
-static long __stdcall guard_veh(void *param)
+static int guard_verify(GUARD_CTX *g);
+
+static int ctx_hw_breakpoint(u8 *ctx)
+{
+#if IS64
+	u32 flags = *(u32 *)(ctx + 0x30);
+	if (!(flags & 0x10u))
+		return 0;
+	if (*(u64 *)(ctx + 0x48) || *(u64 *)(ctx + 0x50) ||
+	    *(u64 *)(ctx + 0x58) || *(u64 *)(ctx + 0x60))
+		return 1;
+	return (*(u64 *)(ctx + 0x70) & 0xFFu) != 0;
+#else
+	u32 flags = *(u32 *)ctx;
+	if (!(flags & 0x10u))
+		return 0;
+	if (*(u32 *)(ctx + 0x04) || *(u32 *)(ctx + 0x08) ||
+	    *(u32 *)(ctx + 0x0C) || *(u32 *)(ctx + 0x10))
+		return 1;
+	return (*(u32 *)(ctx + 0x18) & 0xFFu) != 0;
+#endif
+}
+
+static int guard_foreign(GUARD_CTX *g, size_t ip)
+{
+	if (!g->stub_base || !g->stub_size)
+		return 0;
+	return ip < (size_t)g->stub_base ||
+	       ip >= (size_t)g->stub_base + g->stub_size;
+}
+
+static void guard_note_debug(GUARD_CTX *g, u8 *ctx, EXC_RECORD *r)
+{
+	if (ctx_hw_breakpoint(ctx))
+		_InterlockedIncrement(&g->hw_breakpoints);
+	if ((r->code == EXC_GUARD_PAGE || r->code == EXC_ACCESS_VIOLATION ||
+	     r->code == EXC_SINGLE_STEP) &&
+	    guard_foreign(g, (size_t)r->address))
+		_InterlockedIncrement(&g->foreign_faults);
+}
+
+extern "C" static long __stdcall guard_veh(void *param)
 {
 	EXC_PTRS *p = (EXC_PTRS *)param;
 	if (!p || !p->record || !p->context)
 		return 0;
 	GUARD_CTX *g = g_guard;
-	if (!g || !g->base || !g->vp || !g->tls_get || !g->tls_set)
+	if (!g || !g->region_count || !g->vp || !g->tls_get || !g->tls_set)
 		return 0;
 	EXC_RECORD *r = p->record;
 	u8 *ctx = (u8 *)p->context;
 	size_t tls = (size_t)g->tls_get(g->tls_index);
 	u32 phase = guard_phase(tls);
 
-	 
+	guard_note_debug(g, ctx, r);
+
+	/* First fault doubles as a runtime check of the VEH chain and the
+	 * handler bytes: if either was tampered with, leave hard. */
+	if (g->fault_seq == 0 && g->exit_fn && !guard_verify(g))
+		g->exit_fn(0xE0000002u);
+
 	 
 	 
 	if (g->gctid) {
@@ -1549,16 +1805,14 @@ static long __stdcall guard_veh(void *param)
 
 	if (r->code == EXC_GUARD_PAGE) {
 		size_t addr = (size_t)r->info[1];
-		if (addr < (size_t)g->base || addr >= (size_t)g->base + g->size) {
-			if ((size_t)r->address < (size_t)g->base ||
-			    (size_t)r->address >= (size_t)g->base + g->size)
-				return 0;  
-			addr = (size_t)r->address;
-		}
 		u8 *page;
 		u32 pi = guard_page_index(g, addr, &page);
-		if (pi == ~0u)
-			return 0;  
+		if (pi == ~0u) {
+			addr = (size_t)r->address;
+			pi = guard_page_index(g, addr, &page);
+			if (pi == ~0u)
+				return 0;  
+		}
 		u32 depth;
 		size_t stack;
 		int claim = guard_begin_fault(g, tls, pi, &depth, &stack);
@@ -1570,9 +1824,10 @@ static long __stdcall guard_veh(void *param)
 			int here = guard_contains(g, pi, ip);
 			int exec = access == ACCESS_EXECUTE || addr == ip || here ||
 			           g->page[pi].exec_seen;
+			GUARD_REGION *reg = guard_region_of(g, pi);
 			u32 old = 0;
-			if (g->vp(page, 0x1000, PAGE_RW, &old)) {
-				guard_xor_page(g, page);
+			if (reg && g->vp(page, 0x1000, PAGE_RW, &old)) {
+				guard_xor_page(reg, page);
 				u32 want = gp_want_prot(exec || here);
 				u32 tmp = 0;
 				g->vp(page, 0x1000, want, &tmp);
@@ -1586,12 +1841,11 @@ static long __stdcall guard_veh(void *param)
 
 	if (r->code == EXC_ACCESS_VIOLATION) {
 		size_t addr = (size_t)r->info[1];
-		if (addr < (size_t)g->base || addr >= (size_t)g->base + g->size)
-			return 0;
 		u8 *page;
 		u32 pi = guard_page_index(g, addr, &page);
 		if (pi == ~0u)
 			return 0;
+		GUARD_REGION *reg = guard_region_of(g, pi);
 		int nested = phase == TLS_PHASE_HANDLER || phase == TLS_PHASE_TRAP;
 		u32 access = (u32)r->info[0];
 		size_t ip = ctx_ip(ctx);
@@ -1610,7 +1864,7 @@ static long __stdcall guard_veh(void *param)
 				u32 old = 0;
 				if (!g->vp(page, 0x1000, PAGE_RW, &old))
 					return guard_vp_fail(g, pi, depth, stack);
-				guard_xor_page(g, page);
+				guard_xor_page(reg, page);
 				u32 tmp = 0;
 				g->vp(page, 0x1000, PAGE_RX, &tmp);
 				gp_publish_decrypted(&g->page[pi], 1, 0);
@@ -1642,7 +1896,7 @@ static long __stdcall guard_veh(void *param)
 			u32 old = 0;
 			if (!g->vp(page, 0x1000, PAGE_RW, &old))
 				return guard_vp_fail(g, pi, depth, stack);
-			guard_xor_page(g, page);
+			guard_xor_page(reg, page);
 			u32 want = gp_want_prot(0);
 			u32 tmp = 0;
 			g->vp(page, 0x1000, want, &tmp);
@@ -1658,13 +1912,14 @@ static long __stdcall guard_veh(void *param)
 		u32 cur = guard_page_of(tls);
 		*(u32 *)(ctx + CTX_EFLAGS) &= ~0x100u;
 		size_t ip = ctx_ip(ctx);
+		u32 total = guard_pages(g);
 		 
 		 
 		 
 		 
 		int kept = 0;
 		u32 kept_page = 0;
-		if (cur < g->page_count) {
+		if (cur < total) {
 			if (guard_contains(g, cur, ip)) {
 				kept = 1;
 				kept_page = cur;
@@ -1674,7 +1929,7 @@ static long __stdcall guard_veh(void *param)
 		}
 		for (u32 d = 0; d < depth && d < GUARD_MAX_DEPTH; d++) {
 			u32 pg = guard_stack_page(tls, d);
-			if (pg >= g->page_count)
+			if (pg >= total)
 				continue;
 			if (!kept && guard_contains(g, pg, ip)) {
 				kept = 1;
@@ -1683,13 +1938,44 @@ static long __stdcall guard_veh(void *param)
 			}
 			gp_leave(&g->page[pg]);
 		}
-		for (u32 i = 0; i < g->page_count; i++) {
+		/* Bounded linger: a page kept decrypted because execution stays
+		 * on it is re-encrypted after GUARD_LINGER_MAX further traps, so
+		 * it is not left READY forever. */
+		if (kept) {
+			GUARD_PAGE *kp = &g->page[kept_page];
+			if (kp->linger >= GUARD_LINGER_MAX && kp->users == 1) {
+				gp_leave(kp);
+				GUARD_REGION *kr = guard_region_of(g, kept_page);
+				u8 *kpage = kr ? guard_page_addr(kr, kept_page) : 0;
+				u32 old = 0;
+				if (kr && gp_claim_rearm(kp)) {
+					if (g->vp(kpage, 0x1000, PAGE_RW, &old)) {
+						guard_xor_page(kr, kpage);
+						u32 tmp = 0;
+						g->vp(kpage, 0x1000, GUARD_PROT, &tmp);
+						gp_finish_rearm(kp);
+						kept = 0;
+					} else {
+						gp_abort_rearm(kp);
+						_InterlockedIncrement(&kp->users);
+					}
+				} else {
+					_InterlockedIncrement(&kp->users);
+				}
+			} else if (kp->linger < 0x7FFFFFFF) {
+				_InterlockedIncrement(&kp->linger);
+			}
+		}
+		for (u32 i = 0; i < total; i++) {
 			GUARD_PAGE *pg = &g->page[i];
 			if (pg->state != GP_READY)
 				continue;
 			if (g->multi)
 				continue;  
-			u8 *page = g->base + ((size_t)i << 12);
+			GUARD_REGION *reg = guard_region_of(g, i);
+			if (!reg)
+				continue;
+			u8 *page = guard_page_addr(reg, i);
 			if (guard_contains(g, i, ip)) {
 				 
 				 
@@ -1719,7 +2005,7 @@ static long __stdcall guard_veh(void *param)
 			u32 old = 0;
 			 
 			if (g->vp(page, 0x1000, PAGE_RW, &old)) {
-				guard_xor_page(g, page);
+				guard_xor_page(reg, page);
 				u32 tmp = 0;
 				g->vp(page, 0x1000, GUARD_PROT, &tmp);
 				gp_finish_rearm(pg);
@@ -1736,20 +2022,71 @@ static long __stdcall guard_veh(void *param)
 
  
  
-static __declspec(noinline) void arm_guard(u8 *image, u32 size_of_image,
-                                           SLOT_SET *slots, void *kernel32,
-                                           tLoadLibraryA load,
-                                           tVirtualProtect vp)
+static u32 guard_hash(const u8 *p, u32 n)
 {
-	u32 rva = slots ? slot_get(slots, STUB_GUARD_SLOT) : 0;
-	u32 size = slots ? slot_get(slots, STUB_GUARD_SIZE_SLOT) : 0;
-	if (!rva || !size || !vp || !kernel32)
-		return;
-	if (rva >= size_of_image || size > size_of_image - rva)
-		return;
-	u32 pages = (size + 0xFFF) >> 12;
-	if (pages > GUARD_MAX_PAGES)
-		pages = GUARD_MAX_PAGES;
+	u32 h = FNV_OFFSET;
+	for (u32 i = 0; i < n; i++)
+		h = (h ^ p[i]) * FNV_PRIME;
+	return h;
+}
+
+static int guard_verify(GUARD_CTX *g)
+{
+	if (!g || !g->veh_item)
+		return 0;
+	if (guard_hash((const u8 *)guard_veh, GUARD_HANDLER_BYTES) != g->handler_hash)
+		return 0;
+	u8 *item = (u8 *)g->veh_item;
+	u8 *fl = *(u8 **)item;
+	u8 *bl = *((u8 **)item + 1);
+	if (!fl || !bl)
+		return 0;
+	if (((size_t)fl | (size_t)bl) & (sizeof(void *) - 1))
+		return 0;
+	/* the item must still be linked in the VEH chain: a neighbour has to
+	 * point back at it (an insert may race one direction, a removal drops
+	 * both) */
+	if (*(u8 **)(fl + sizeof(void *)) != item && *(u8 **)bl != item)
+		return 0;
+	if (g->handler_off) {
+		u32 off = g->handler_off - 1;
+		if (*(void **)(item + off) != (void *)guard_veh)
+			return 0;
+	}
+	return 1;
+}
+
+static int guard_self_check(void)
+{
+	if (!g_guard_required)
+		return 1;
+	if (!g_guard)
+		return 0;
+	return guard_verify(g_guard);
+}
+
+static __declspec(noinline) int arm_guard(u8 *image, u32 size_of_image,
+                                         SLOT_SET *slots, void *kernel32,
+                                         tLoadLibraryA load,
+                                         tVirtualProtect vp,
+                                         u8 *stub_base, u32 stub_size)
+{
+	if (!slots || !vp || !kernel32)
+		return 1;
+	u32 rva[GUARD_MAX_REGIONS];
+	u32 size[GUARD_MAX_REGIONS];
+	rva[0] = slot_get(slots, STUB_GUARD_SLOT);
+	size[0] = slot_get(slots, STUB_GUARD_SIZE_SLOT);
+	rva[1] = slot_get(slots, STUB_GUARD2_SLOT);
+	size[1] = slot_get(slots, STUB_GUARD2_SIZE_SLOT);
+	rva[2] = slot_get(slots, STUB_GUARD3_SLOT);
+	size[2] = slot_get(slots, STUB_GUARD3_SIZE_SLOT);
+	u32 wanted = 0;
+	for (u32 i = 0; i < GUARD_MAX_REGIONS; i++)
+		if (rva[i] && size[i])
+			wanted++;
+	if (!wanted)
+		return 1;
 
 	char add_name[29] = { 'A','d','d','V','e','c','t','o','r','e','d','E','x',
 	                      'c','e','p','t','i','o','n','H','a','n','d','l','e','r',0 };
@@ -1768,18 +2105,13 @@ static __declspec(noinline) void arm_guard(u8 *image, u32 size_of_image,
 	tSwitchToThread st = (tSwitchToThread)resolve_name(kernel32, load, st_name);
 	tGetCurrentThreadId gctid = (tGetCurrentThreadId)resolve_name(kernel32, load, ct_name);
 	if (!add || !vq || !va || !ta || !tg || !ts)
-		return;
+		return 0;
 	u32 tls_index = ta();
 	if (tls_index == 0xFFFFFFFFu)
-		return;
+		return 0;
 	GUARD_CTX *g = (GUARD_CTX *)va(0, sizeof(GUARD_CTX), 0x3000, 0x04);
 	if (!g)
-		return;
-	g->base = image + rva;
-	g->size = pages << 12;
-	g->data_size = size;
-	g->key = *(u32 *)g->base;  
-	g->page_count = pages;
+		return 0;
 	g->tls_index = tls_index;
 	g->vp = vp;
 	g->vq = vq;
@@ -1787,22 +2119,123 @@ static __declspec(noinline) void arm_guard(u8 *image, u32 size_of_image,
 	g->tls_set = ts;
 	g->st = st;
 	g->gctid = gctid;
-	 
-	 
-	 
-	 
+	g->stub_base = stub_base;
+	g->stub_size = stub_size;
+	g->exit_fn = exit_process_fn(kernel32, load);
+	u32 total = 0;
+	u32 armed = 0;
+	for (u32 i = 0; i < GUARD_MAX_REGIONS; i++) {
+		if (!rva[i] || !size[i])
+			continue;
+		u32 start = rva[i] & ~0xFFFu;
+		u32 delta = rva[i] - start;
+		if (start >= size_of_image)
+			return 0;
+		u64 end = (u64)start + delta + size[i];
+		if (end > size_of_image)
+			end = size_of_image;
+		u32 span = (u32)(end - start);
+		u32 pages = (span + 0xFFF) >> 12;
+		if (pages > GUARD_MAX_PAGES - total)
+			pages = GUARD_MAX_PAGES - total;
+		if (!pages)
+			return 0;
+		u8 *base = image + start;
+		u32 mapped = pages << 12;
+		int overlap = 0;
+		for (u32 k = 0; k < g->region_count; k++) {
+			GUARD_REGION *o = &g->region[k];
+			if (base < o->base + o->size && o->base < base + mapped)
+				overlap = 1;
+		}
+		if (overlap)
+			continue;
+		GUARD_REGION *r = &g->region[g->region_count++];
+		r->base = base;
+		r->size = mapped;
+		r->data_size = i ? mapped : (span < mapped ? span : mapped);
+		r->key = *(u32 *)base;
+		r->page_first = total;
+		r->page_count = pages;
+		r->skip_first = i ? 0 : 1;
+		r->arm_encrypt = i ? 1 : 0;
+		total += pages;
+		armed |= 1u << i;
+	}
+	if (!g->region_count)
+		return 0;
+	u32 mask = slot_get(slots, STUB_GUARD_MASK_SLOT);
+	if (mask && (mask & ~armed))
+		return 0;   /* an expected region could not be covered */
 	u8 *pp = (u8 *)((size_t)&g_guard & ~(size_t)0xFFF);
 	u8 *cp = (u8 *)((size_t)&arm_guard & ~(size_t)0xFFF);
 	u32 raise = (pp == cp) ? PAGE_RWX : PAGE_RW;
 	u32 old = 0;
 	if (!vp(pp, 0x1000, raise, &old))
-		return;
+		return 0;
 	g_guard = g;
+	g_guard_required = 1;
 	u32 tmp = 0;
 	vp(pp, 0x1000, old, &tmp);
-	if (!add(1, (tVeh)guard_veh))  
-		return;
-	vp(g->base, g->size, GUARD_PROT, &old);
+	g->veh_item = add(1, (tVeh)guard_veh);
+	if (!g->veh_item)
+		return 0;
+	g->handler_hash = guard_hash((const u8 *)guard_veh, GUARD_HANDLER_BYTES);
+	for (u32 off = 0; off + sizeof(void *) <= 0x28; off += sizeof(void *)) {
+		if (*(void **)((u8 *)g->veh_item + off) == (void *)guard_veh) {
+			g->handler_off = off + 1;
+			break;
+		}
+	}
+	if (!guard_verify(g))
+		return 0;
+	/* Payload regions are encrypted here, first word included; the decoy
+	 * was already encrypted by the packer and keeps its stored key word.
+	 * The pages may be RX (OEP) or RO, so raise them to RW first. */
+	u32 enc_old[GUARD_MAX_REGIONS];
+	for (u32 i = 0; i < g->region_count; i++) {
+		GUARD_REGION *r = &g->region[i];
+		enc_old[i] = 0;
+		if (!r->arm_encrypt)
+			continue;
+		if (!vp(r->base, r->size, PAGE_RW, &enc_old[i])) {
+			for (u32 k = 0; k < i; k++) {
+				GUARD_REGION *q = &g->region[k];
+				if (!q->arm_encrypt)
+					continue;
+				for (u32 p = 0; p < q->page_count; p++)
+					guard_xor_page(q, q->base + ((size_t)p << 12));
+				u32 back = 0;
+				vp(q->base, q->size, enc_old[k], &back);
+			}
+			return 0;
+		}
+		for (u32 p = 0; p < r->page_count; p++)
+			guard_xor_page(r, r->base + ((size_t)p << 12));
+	}
+	u32 saved[GUARD_MAX_REGIONS];
+	for (u32 i = 0; i < g->region_count; i++) {
+		GUARD_REGION *r = &g->region[i];
+		saved[i] = 0;
+		if (!vp(r->base, r->size, GUARD_PROT, &saved[i])) {
+			for (u32 k = 0; k < i; k++) {
+				GUARD_REGION *q = &g->region[k];
+				u32 back = 0;
+				vp(q->base, q->size, saved[k], &back);
+			}
+			for (u32 k = 0; k <= i; k++) {
+				GUARD_REGION *q = &g->region[k];
+				if (!q->arm_encrypt)
+					continue;
+				for (u32 p = 0; p < q->page_count; p++)
+					guard_xor_page(q, q->base + ((size_t)p << 12));
+				u32 back = 0;
+				vp(q->base, q->size, enc_old[k], &back);
+			}
+			return 0;
+		}
+	}
+	return 1;
 }
 
  
@@ -1883,21 +2316,35 @@ static u8 *find_slots_in_section(u8 *image, u32 nt, u16 section_count,
 		 * relocated address (slots_decode/slot_key do). */
 		if (vp)
 			patch_abs_relocs(base, end, vp);
+		u8 *tampered = 0;
 		for (u32 off = STUB_MAGIC_SLOT; off + 16 <= end; off++) {
+			if (off - STUB_MAGIC_SLOT + SLOT_BLOCK_END > end)
+				continue;
 			u32 w = *(u32 *)(base + off);
 			if ((w ^ FP_STUB_MAGIC_KEY) != FP_STUB_MAGIC)
 				continue;
+			u8 *cand = base + off - STUB_MAGIC_SLOT;
 			SLOT_SET dec;
-			slots_decode(base + off - STUB_MAGIC_SLOT, &dec);
-			u32 e = slot_get(&dec, STUB_ENTRY_OFFSET);
+			bool mac_ok = slots_decode(cand, &dec);
+			u32 state;
+			u32 e = slot_entry_rva(cand, image, &dec, size_of_image,
+			                       &state);
 			u32 t = slot_get(&dec, STUB_TABLE_SLOT);
 			u32 r = slot_get(&dec, STUB_RES_SLOT);
-			if (!e || e >= size_of_image)
+			if (state == SLOT_ENTRY_BAD)
+				continue;
+			if (state == SLOT_ENTRY_LEGACY && (!e || e >= size_of_image))
 				continue;
 			if ((t && t >= size_of_image) || (r && r >= size_of_image))
 				continue;
-			return base + off;
+			if (mac_ok)
+				return base + off;
+			/* A plausible block with a bad MAC: surface it so the caller
+			 * can terminate instead of falling back to the OEP. */
+			tampered = base + off;
 		}
+		if (tampered)
+			return tampered;
 	}
 	return 0;
 }
@@ -2009,12 +2456,13 @@ static u32 g_first_stage_done;
 
 static bool first_stage(u8 *image, u32 nt, u16 section_count,
                         u32 size_of_image, SLOT_SET *slots, u32 marker,
-                        u32 seed_key, tVirtualProtect vp,
+                        const MASTER_KEY *master, tVirtualProtect vp,
                         tLoadLibraryA load)
 {
 	u32 table_rva = slots ? slot_get(slots, STUB_TABLE_SLOT) : 0;
 	u32 res_rva = slots ? slot_get(slots, STUB_RES_SLOT) : 0;
 	u32 guard_rva = slots ? slot_get(slots, STUB_GUARD_SLOT) : 0;
+	u32 guard_size = slots ? slot_get(slots, STUB_GUARD_SIZE_SLOT) : 0;
 	u16 optional_size = *(u16 *)(image + nt + 20);
 	u8 *section = image + nt + 24 + optional_size;
 	for (u16 i = 0; i < section_count; i++, section += 40) {
@@ -2023,7 +2471,8 @@ static bool first_stage(u8 *image, u32 nt, u16 section_count,
 		if (vsize && name_has_marker(section, marker)) {
 			 
 			 
-			if (guard_rva && vaddr == guard_rva)
+			if (guard_rva && vaddr >= guard_rva &&
+			    vaddr - guard_rva < guard_size)
 				continue;
 			 
 			if ((table_rva && vaddr == table_rva) ||
@@ -2045,9 +2494,9 @@ static bool first_stage(u8 *image, u32 nt, u16 section_count,
 			}
 		}
 	}
-	if (!resolve_imports(image, table_rva, size_of_image, vp, load, seed_key))
+	if (!resolve_imports(image, table_rva, size_of_image, vp, load, master))
 		return false;
-	decrypt_resources(image, nt, res_rva, size_of_image, vp);
+	decrypt_resources(image, nt, res_rva, size_of_image, vp, master);
 	return true;
 }
 
@@ -2080,12 +2529,21 @@ static u8 *locate_stub(u8 *image, u32 nt, u16 section_count,
 #endif
 }
 
-static u32 stub_config(const u8 *stub, SLOT_SET *slots, u32 *seed)
+static u32 stub_config(const u8 *stub, SLOT_SET *slots, MASTER_KEY *master,
+                       bool *ok)
 {
-	slots_decode(stub, slots);
+	if (!slots_decode(stub, slots)) {
+		for (u32 i = 0; i < 32; i++)
+			master->k[i] = 0;
+		*ok = false;
+		return 0;
+	}
 	u8 key[32];
 	slot_key(stub, key);
-	*seed = key_seed32(key);
+	derive_master(key, master);
+	for (u32 i = 0; i < 32; i++)
+		key[i] = 0;
+	*ok = true;
 	return slot_get(slots, STUB_MARKER_SLOT);
 }
 
@@ -2111,11 +2569,15 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	tLoadLibraryA load = load_library_a(kernel32);
 	tVirtualProtect vp = virtual_protect_fn(kernel32, load);
 	u8 *stub = locate_stub(image, nt, section_count, size_of_image, vp);
-	if (!stub)
-		return;
 	SLOT_SET dec;
-	u32 seed_key;
-	u32 marker = stub_config(stub, &dec, &seed_key);
+	MASTER_KEY master;
+	bool ok = false;
+	u32 marker = stub ? stub_config(stub, &dec, &master, &ok) : 0;
+	if (!stub || !ok) {
+		if (reason == 1)
+			fail_closed(kernel32, load);
+		return;
+	}
 	SLOT_SET *slots = &dec;
 
 	u32 idx_rva = slot_get(slots, STUB_TLS_INDEX_SLOT);
@@ -2131,7 +2593,7 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 		u32 old = 0;
 		if (vp && vp(flag_page, 0x1000, 0x04, &old)) {  
 			if (!first_stage(image, nt, section_count, size_of_image, slots,
-			                 marker, seed_key, vp, load))
+			                 marker, &master, vp, load))
 				fail_closed(kernel32, load);
 			*first_done = 1;
 			u32 tmp = 0;
@@ -2152,6 +2614,56 @@ extern "C" void __stdcall stub_tls_entry(void *h, u32 reason, void *reserved)
 	}
 }
 
+static __declspec(noinline) void transfer_to_oep(u8 *image, u32 nt,
+                                                u16 section_count,
+                                                u32 size_of_image,
+                                                SLOT_SET *slots, u8 *stub,
+                                                void *kernel32,
+                                                tLoadLibraryA load,
+                                                tVirtualProtect vp)
+{
+	u32 entry_rva = 0;
+	if (slots) {
+		u32 entry_state;
+		entry_rva = slot_entry_rva(stub, image, slots, size_of_image,
+		                           &entry_state);
+		if (entry_state == SLOT_ENTRY_BAD)
+			fail_closed(kernel32, load);
+		if (entry_state == SLOT_ENTRY_LEGACY)
+			entry_rva = *(u32 *)(image + nt + 24 + 16);
+	}
+	if (entry_rva == 0 || entry_rva >= size_of_image)
+		fail_closed(kernel32, load);
+	u32 stub_size = 0;
+	u8 *stub_base = stub ? find_self_section(image, nt, section_count, stub,
+	                                        &stub_size) : 0;
+	u32 guard_cfg = slots ? slot_get(slots, STUB_CONFIG_SLOT) : 0;
+	int guard_required = (guard_cfg & STUB_CONFIG_GUARD) != 0;
+	if (guard_required) {
+		u32 mask = slots ? slot_get(slots, STUB_GUARD_MASK_SLOT) : 0;
+		if (!mask)
+			mask = 1;
+		u32 gr[GUARD_MAX_REGIONS];
+		u32 gs[GUARD_MAX_REGIONS];
+		gr[0] = slots ? slot_get(slots, STUB_GUARD_SLOT) : 0;
+		gs[0] = slots ? slot_get(slots, STUB_GUARD_SIZE_SLOT) : 0;
+		gr[1] = slots ? slot_get(slots, STUB_GUARD2_SLOT) : 0;
+		gs[1] = slots ? slot_get(slots, STUB_GUARD2_SIZE_SLOT) : 0;
+		gr[2] = slots ? slot_get(slots, STUB_GUARD3_SLOT) : 0;
+		gs[2] = slots ? slot_get(slots, STUB_GUARD3_SIZE_SLOT) : 0;
+		for (u32 i = 0; i < GUARD_MAX_REGIONS; i++)
+			if ((mask & (1u << i)) && (!gr[i] || !gs[i]))
+				exit_with(kernel32, load, 0xE0000004u);
+	}
+	if (!arm_guard(image, size_of_image, slots, kernel32, load, vp,
+	               stub_base, stub_size) && guard_required)
+		exit_with(kernel32, load, 0xE0000003u);
+	if (slots)
+		zero_bytes(slots, sizeof(*slots));
+	void (*target)() = (void (*)())(image + entry_rva);
+	target();
+}
+
 extern "C" __declspec(noreturn) void stub_entry()
 {
 	u32 nt;
@@ -2164,21 +2676,24 @@ extern "C" __declspec(noreturn) void stub_entry()
 	u8 *stub = locate_stub(image, nt, section_count, size_of_image,
 	                       virtual_protect);
 	SLOT_SET dec;
+	MASTER_KEY master;
+	bool ok = false;
 	SLOT_SET *slots = 0;
 	u32 marker = 0;
-	u32 seed_key = 0;
 	if (stub) {
-		marker = stub_config(stub, &dec, &seed_key);
+		marker = stub_config(stub, &dec, &master, &ok);
+		if (!ok)
+			fail_closed(kernel32, load);
 		slots = &dec;
+	} else {
+		fail_closed(kernel32, load);
 	}
-	u32 entry_rva = slots ? slot_get(slots, STUB_ENTRY_OFFSET) : 0;
-	if (entry_rva == 0)
-		entry_rva = *(u32 *)(image + nt + 24 + 16);
+
 
 	u32 *first_done = first_stage_flag(image, nt, section_count, stub);
 	if (!first_done || !*first_done) {
 		if (!first_stage(image, nt, section_count, size_of_image, slots,
-		                 marker, seed_key, virtual_protect, load))
+		                 marker, &master, virtual_protect, load))
 			fail_closed(kernel32, load);
 	}
 
@@ -2188,8 +2703,10 @@ extern "C" __declspec(noreturn) void stub_entry()
 	 
 	 
 	if (slots) {
-		extended_layer(image, nt, section_count, size_of_image, stub, slots,
-		               kernel32, load, virtual_protect);
+		if (extended_layer(image, nt, section_count, size_of_image, stub,
+		                   slots, &master, kernel32, load,
+		                   virtual_protect))
+			exit_with(kernel32, load, 0xC0000002u);
 		 
 		 
 		 
@@ -2205,12 +2722,8 @@ extern "C" __declspec(noreturn) void stub_entry()
 			exit_with(kernel32, load, 0xC0000003u);
 	}
 
-	 
-	 
-	arm_guard(image, size_of_image, slots, kernel32, load, virtual_protect);
-
-	void (*original_entry)() = (void (*)())(image + entry_rva);
-	original_entry();
+	transfer_to_oep(image, nt, section_count, size_of_image, slots, stub,
+	                kernel32, load, virtual_protect);
 	for (;;) {
 	}
 }

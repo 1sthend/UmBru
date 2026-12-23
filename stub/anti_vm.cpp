@@ -27,8 +27,13 @@
 
 #include <intrin.h>
 #include "anti_vm.h"
+#include "freestanding.h"
 
  
+// String probes.  cs_N writes a narrow (char) literal and ws_N a wide
+// (wchar_t) literal into a caller-supplied volatile buffer one character at a
+// time, so the text never appears in .rdata.  N is a stable probe id, not a
+// call order; ids are grouped by check family (docs/STUB_DESIGN.md 2.1).
 static void cs_0(volatile char *d)
 {
 	d[0] = 'V';
@@ -1103,352 +1108,23 @@ static void ws_63(volatile wchar_t *d)
 	d[1] = 0;
 }
 
-static void ws_64(volatile wchar_t *d)
+static const wchar_t GPU_CLASS_PREFIX[] =
+	L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\000";
+
+ 
+__declspec(noinline) static const wchar_t *gpu_class_prefix()
 {
-	d[0] = L'S';
-	d[1] = L'Y';
-	d[2] = L'S';
-	d[3] = L'T';
-	d[4] = L'E';
-	d[5] = L'M';
-	d[6] = L'\\';
-	d[7] = L'C';
-	d[8] = L'u';
-	d[9] = L'r';
-	d[10] = L'r';
-	d[11] = L'e';
-	d[12] = L'n';
-	d[13] = L't';
-	d[14] = L'C';
-	d[15] = L'o';
-	d[16] = L'n';
-	d[17] = L't';
-	d[18] = L'r';
-	d[19] = L'o';
-	d[20] = L'l';
-	d[21] = L'S';
-	d[22] = L'e';
-	d[23] = L't';
-	d[24] = L'\\';
-	d[25] = L'C';
-	d[26] = L'o';
-	d[27] = L'n';
-	d[28] = L't';
-	d[29] = L'r';
-	d[30] = L'o';
-	d[31] = L'l';
-	d[32] = L'\\';
-	d[33] = L'C';
-	d[34] = L'l';
-	d[35] = L'a';
-	d[36] = L's';
-	d[37] = L's';
-	d[38] = L'\\';
-	d[39] = L'{';
-	d[40] = L'4';
-	d[41] = L'd';
-	d[42] = L'3';
-	d[43] = L'6';
-	d[44] = L'e';
-	d[45] = L'9';
-	d[46] = L'6';
-	d[47] = L'8';
-	d[48] = L'-';
-	d[49] = L'e';
-	d[50] = L'3';
-	d[51] = L'2';
-	d[52] = L'5';
-	d[53] = L'-';
-	d[54] = L'1';
-	d[55] = L'1';
-	d[56] = L'c';
-	d[57] = L'e';
-	d[58] = L'-';
-	d[59] = L'b';
-	d[60] = L'f';
-	d[61] = L'c';
-	d[62] = L'1';
-	d[63] = L'-';
-	d[64] = L'0';
-	d[65] = L'8';
-	d[66] = L'0';
-	d[67] = L'0';
-	d[68] = L'2';
-	d[69] = L'b';
-	d[70] = L'e';
-	d[71] = L'1';
-	d[72] = L'0';
-	d[73] = L'3';
-	d[74] = L'1';
-	d[75] = L'8';
-	d[76] = L'}';
-	d[77] = L'\\';
-	d[78] = L'0';
-	d[79] = L'0';
-	d[80] = L'0';
-	d[81] = L'0';
-	d[82] = 0;
+	return GPU_CLASS_PREFIX;
 }
 
-static void ws_65(volatile wchar_t *d)
+static void ws_gpu_class_instance(volatile wchar_t *d, unsigned instance)
 {
-	d[0] = L'S';
-	d[1] = L'Y';
-	d[2] = L'S';
-	d[3] = L'T';
-	d[4] = L'E';
-	d[5] = L'M';
-	d[6] = L'\\';
-	d[7] = L'C';
-	d[8] = L'u';
-	d[9] = L'r';
-	d[10] = L'r';
-	d[11] = L'e';
-	d[12] = L'n';
-	d[13] = L't';
-	d[14] = L'C';
-	d[15] = L'o';
-	d[16] = L'n';
-	d[17] = L't';
-	d[18] = L'r';
-	d[19] = L'o';
-	d[20] = L'l';
-	d[21] = L'S';
-	d[22] = L'e';
-	d[23] = L't';
-	d[24] = L'\\';
-	d[25] = L'C';
-	d[26] = L'o';
-	d[27] = L'n';
-	d[28] = L't';
-	d[29] = L'r';
-	d[30] = L'o';
-	d[31] = L'l';
-	d[32] = L'\\';
-	d[33] = L'C';
-	d[34] = L'l';
-	d[35] = L'a';
-	d[36] = L's';
-	d[37] = L's';
-	d[38] = L'\\';
-	d[39] = L'{';
-	d[40] = L'4';
-	d[41] = L'd';
-	d[42] = L'3';
-	d[43] = L'6';
-	d[44] = L'e';
-	d[45] = L'9';
-	d[46] = L'6';
-	d[47] = L'8';
-	d[48] = L'-';
-	d[49] = L'e';
-	d[50] = L'3';
-	d[51] = L'2';
-	d[52] = L'5';
-	d[53] = L'-';
-	d[54] = L'1';
-	d[55] = L'1';
-	d[56] = L'c';
-	d[57] = L'e';
-	d[58] = L'-';
-	d[59] = L'b';
-	d[60] = L'f';
-	d[61] = L'c';
-	d[62] = L'1';
-	d[63] = L'-';
-	d[64] = L'0';
-	d[65] = L'8';
-	d[66] = L'0';
-	d[67] = L'0';
-	d[68] = L'2';
-	d[69] = L'b';
-	d[70] = L'e';
-	d[71] = L'1';
-	d[72] = L'0';
-	d[73] = L'3';
-	d[74] = L'1';
-	d[75] = L'8';
-	d[76] = L'}';
-	d[77] = L'\\';
-	d[78] = L'0';
-	d[79] = L'0';
-	d[80] = L'0';
-	d[81] = L'1';
-	d[82] = 0;
-}
-
-static void ws_66(volatile wchar_t *d)
-{
-	d[0] = L'S';
-	d[1] = L'Y';
-	d[2] = L'S';
-	d[3] = L'T';
-	d[4] = L'E';
-	d[5] = L'M';
-	d[6] = L'\\';
-	d[7] = L'C';
-	d[8] = L'u';
-	d[9] = L'r';
-	d[10] = L'r';
-	d[11] = L'e';
-	d[12] = L'n';
-	d[13] = L't';
-	d[14] = L'C';
-	d[15] = L'o';
-	d[16] = L'n';
-	d[17] = L't';
-	d[18] = L'r';
-	d[19] = L'o';
-	d[20] = L'l';
-	d[21] = L'S';
-	d[22] = L'e';
-	d[23] = L't';
-	d[24] = L'\\';
-	d[25] = L'C';
-	d[26] = L'o';
-	d[27] = L'n';
-	d[28] = L't';
-	d[29] = L'r';
-	d[30] = L'o';
-	d[31] = L'l';
-	d[32] = L'\\';
-	d[33] = L'C';
-	d[34] = L'l';
-	d[35] = L'a';
-	d[36] = L's';
-	d[37] = L's';
-	d[38] = L'\\';
-	d[39] = L'{';
-	d[40] = L'4';
-	d[41] = L'd';
-	d[42] = L'3';
-	d[43] = L'6';
-	d[44] = L'e';
-	d[45] = L'9';
-	d[46] = L'6';
-	d[47] = L'8';
-	d[48] = L'-';
-	d[49] = L'e';
-	d[50] = L'3';
-	d[51] = L'2';
-	d[52] = L'5';
-	d[53] = L'-';
-	d[54] = L'1';
-	d[55] = L'1';
-	d[56] = L'c';
-	d[57] = L'e';
-	d[58] = L'-';
-	d[59] = L'b';
-	d[60] = L'f';
-	d[61] = L'c';
-	d[62] = L'1';
-	d[63] = L'-';
-	d[64] = L'0';
-	d[65] = L'8';
-	d[66] = L'0';
-	d[67] = L'0';
-	d[68] = L'2';
-	d[69] = L'b';
-	d[70] = L'e';
-	d[71] = L'1';
-	d[72] = L'0';
-	d[73] = L'3';
-	d[74] = L'1';
-	d[75] = L'8';
-	d[76] = L'}';
-	d[77] = L'\\';
-	d[78] = L'0';
-	d[79] = L'0';
-	d[80] = L'0';
-	d[81] = L'2';
-	d[82] = 0;
-}
-
-static void ws_67(volatile wchar_t *d)
-{
-	d[0] = L'S';
-	d[1] = L'Y';
-	d[2] = L'S';
-	d[3] = L'T';
-	d[4] = L'E';
-	d[5] = L'M';
-	d[6] = L'\\';
-	d[7] = L'C';
-	d[8] = L'u';
-	d[9] = L'r';
-	d[10] = L'r';
-	d[11] = L'e';
-	d[12] = L'n';
-	d[13] = L't';
-	d[14] = L'C';
-	d[15] = L'o';
-	d[16] = L'n';
-	d[17] = L't';
-	d[18] = L'r';
-	d[19] = L'o';
-	d[20] = L'l';
-	d[21] = L'S';
-	d[22] = L'e';
-	d[23] = L't';
-	d[24] = L'\\';
-	d[25] = L'C';
-	d[26] = L'o';
-	d[27] = L'n';
-	d[28] = L't';
-	d[29] = L'r';
-	d[30] = L'o';
-	d[31] = L'l';
-	d[32] = L'\\';
-	d[33] = L'C';
-	d[34] = L'l';
-	d[35] = L'a';
-	d[36] = L's';
-	d[37] = L's';
-	d[38] = L'\\';
-	d[39] = L'{';
-	d[40] = L'4';
-	d[41] = L'd';
-	d[42] = L'3';
-	d[43] = L'6';
-	d[44] = L'e';
-	d[45] = L'9';
-	d[46] = L'6';
-	d[47] = L'8';
-	d[48] = L'-';
-	d[49] = L'e';
-	d[50] = L'3';
-	d[51] = L'2';
-	d[52] = L'5';
-	d[53] = L'-';
-	d[54] = L'1';
-	d[55] = L'1';
-	d[56] = L'c';
-	d[57] = L'e';
-	d[58] = L'-';
-	d[59] = L'b';
-	d[60] = L'f';
-	d[61] = L'c';
-	d[62] = L'1';
-	d[63] = L'-';
-	d[64] = L'0';
-	d[65] = L'8';
-	d[66] = L'0';
-	d[67] = L'0';
-	d[68] = L'2';
-	d[69] = L'b';
-	d[70] = L'e';
-	d[71] = L'1';
-	d[72] = L'0';
-	d[73] = L'3';
-	d[74] = L'1';
-	d[75] = L'8';
-	d[76] = L'}';
-	d[77] = L'\\';
-	d[78] = L'0';
-	d[79] = L'0';
-	d[80] = L'0';
-	d[81] = L'3';
-	d[82] = 0;
+	const wchar_t *p = gpu_class_prefix();
+	unsigned i = 0;
+	for (; p[i]; i++)
+		d[i] = p[i];
+	d[i] = (wchar_t)(L'0' + (instance & 3));
+	d[i + 1] = 0;
 }
 
 static void ws_68(volatile wchar_t *d)
@@ -1466,6 +1142,113 @@ static void ws_68(volatile wchar_t *d)
 	d[10] = 0;
 }
 
+static void ws_69(volatile wchar_t *d)
+{
+	d[0] = L'S';
+	d[1] = L'O';
+	d[2] = L'F';
+	d[3] = L'T';
+	d[4] = L'W';
+	d[5] = L'A';
+	d[6] = L'R';
+	d[7] = L'E';
+	d[8] = L'\\';
+	d[9] = L'C';
+	d[10] = L'i';
+	d[11] = L't';
+	d[12] = L'r';
+	d[13] = L'i';
+	d[14] = L'x';
+	d[15] = 0;
+}
+
+static void ws_70(volatile wchar_t *d)
+{
+	d[0] = L'S';
+	d[1] = L'O';
+	d[2] = L'F';
+	d[3] = L'T';
+	d[4] = L'W';
+	d[5] = L'A';
+	d[6] = L'R';
+	d[7] = L'E';
+	d[8] = L'\\';
+	d[9] = L'V';
+	d[10] = L'M';
+	d[11] = L'w';
+	d[12] = L'a';
+	d[13] = L'r';
+	d[14] = L'e';
+	d[15] = L',';
+	d[16] = L' ';
+	d[17] = L'I';
+	d[18] = L'n';
+	d[19] = L'c';
+	d[20] = L'.';
+	d[21] = L'\\';
+	d[22] = L'V';
+	d[23] = L'M';
+	d[24] = L'w';
+	d[25] = L'a';
+	d[26] = L'r';
+	d[27] = L'e';
+	d[28] = L' ';
+	d[29] = L'V';
+	d[30] = L'D';
+	d[31] = L'M';
+	d[32] = 0;
+}
+
+static void ws_71(volatile wchar_t *d)
+{
+	d[0] = L'S';
+	d[1] = L'O';
+	d[2] = L'F';
+	d[3] = L'T';
+	d[4] = L'W';
+	d[5] = L'A';
+	d[6] = L'R';
+	d[7] = L'E';
+	d[8] = L'\\';
+	d[9] = L'M';
+	d[10] = L'i';
+	d[11] = L'c';
+	d[12] = L'r';
+	d[13] = L'o';
+	d[14] = L's';
+	d[15] = L'o';
+	d[16] = L'f';
+	d[17] = L't';
+	d[18] = L'\\';
+	d[19] = L'T';
+	d[20] = L'e';
+	d[21] = L'r';
+	d[22] = L'm';
+	d[23] = L'i';
+	d[24] = L'n';
+	d[25] = L'a';
+	d[26] = L'l';
+	d[27] = L' ';
+	d[28] = L'S';
+	d[29] = L'e';
+	d[30] = L'r';
+	d[31] = L'v';
+	d[32] = L'e';
+	d[33] = L'r';
+	d[34] = 0;
+}
+
+static void cs_72(volatile char *d)
+{
+	d[0] = 'c';
+	d[1] = 'i';
+	d[2] = 't';
+	d[3] = 'r';
+	d[4] = 'i';
+	d[5] = 'x';
+	d[6] = 0;
+}
+
 
 typedef unsigned long long u64;
 typedef unsigned int u32;
@@ -1473,62 +1256,11 @@ typedef unsigned short u16;
 typedef unsigned char u8;
 
 #if defined(_M_X64) || defined(_M_AMD64)
-#define IS64 1
-#else
-#define IS64 0
-#endif
-
- 
-static u8 *peb_ldr_head()
-{
-#if IS64
-	u8 *peb = (u8 *)__readgsqword(0x60);
-	return *(u8 **)(peb + 0x18) + 0x10;
-#else
-	u8 *peb = (u8 *)__readfsdword(0x30);
-	return *(u8 **)(peb + 0x0C) + 0x0C;
-#endif
-}
-
-#if IS64
-#define EXPORT_DIR_OFF 0x88  
 typedef u64 ULONG_PTR;
 #else
-#define EXPORT_DIR_OFF 0x78  
 typedef u32 ULONG_PTR;
 #endif
 
-static u8 *ldr_entry_base(u8 *cur)
-{
-#if IS64
-	return *(u8 **)(cur + 0x30);
-#else
-	return *(u8 **)(cur + 0x18);
-#endif
-}
-
-static u16 ldr_entry_name_len(u8 *cur)
-{
-#if IS64
-	return *(u16 *)(cur + 0x58);
-#else
-	return *(u16 *)(cur + 0x2C);
-#endif
-}
-
-static wchar_t *ldr_entry_name_buf(u8 *cur)
-{
-#if IS64
-	return *(wchar_t **)(cur + 0x60);
-#else
-	return *(wchar_t **)(cur + 0x30);
-#endif
-}
-
-#define FNV_OFFSET 0x811C9DC5u
-#define FNV_PRIME 0x01000193u
- 
- 
 #define H_KERNEL32_DLL 0xA3E6F6C3u
 #define H_LOADLIBRARYA 0x4DBC712Fu
 #define H_GETTICKCOUNT64 0xB63CA8F7u
@@ -1558,134 +1290,13 @@ typedef void *(__stdcall *tLoadLibraryA)(const char *);
  
  
 
-static u32 fnv_step(u32 h, u8 c)
-{
-	if (c >= 'A' && c <= 'Z')
-		c = (u8)(c + 32);
-	return (h ^ c) * FNV_PRIME;
-}
-
-static u32 hash_name(const char *s)
-{
-	u32 h = FNV_OFFSET;
-	while (*s)
-		h = fnv_step(h, (u8)*s++);
-	return h;
-}
-
-static u32 hash_wide_n(const wchar_t *w, u32 n)
-{
-	u32 h = FNV_OFFSET;
-	for (u32 i = 0; i < n; i++) {
-		wchar_t c = w[i];
-		if (c > 0xFF)
-			c = '?';
-		h = fnv_step(h, (u8)c);
-	}
-	return h;
-}
-
-static void *find_loaded_module_hash(u32 want)
-{
-	u8 *head = peb_ldr_head();
-	u8 *cur = *(u8 **)head;
-	while (cur && cur != head) {
-		u8 *base = ldr_entry_base(cur);
-		u16 len = ldr_entry_name_len(cur);
-		wchar_t *buf = ldr_entry_name_buf(cur);
-		if (base && len >= 2 && buf && hash_wide_n(buf, len / 2) == want)
-			return base;
-		cur = *(u8 **)cur;
-	}
-	return 0;
-}
-
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth);
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth);
-
-static void *resolve_forwarder(const char *fwd, tLoadLibraryA load, int depth)
-{
-	if (!fwd || depth >= 8)
-		return 0;
-	char dll[64];
-	u32 n = 0;
-	while (fwd[n] && fwd[n] != '.' && n < 63) {
-		dll[n] = fwd[n];
-		n++;
-	}
-	dll[n] = 0;
-	const char *fn = fwd + n;
-	if (*fn == '.')
-		fn++;
-	void *mod = find_loaded_module_hash(hash_name(dll));
-	if (!mod && load)
-		mod = load(dll);
-	if (!mod)
-		return 0;
-	if (*fn == '#') {
-		u32 ord = 0;
-		fn++;
-		while (*fn >= '0' && *fn <= '9')
-			ord = ord * 10 + (u32)(*fn++ - '0');
-		return find_export_ordinal(mod, ord, load, depth + 1);
-	}
-	return find_export_hash(mod, hash_name(fn), load, depth + 1);
-}
-
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nnames = *(u32 *)(exp + 0x18);
-	u32 names = *(u32 *)(exp + 0x20);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	u32 ords = *(u32 *)(exp + 0x24);
-	for (u32 i = 0; i < nnames; i++) {
-		const char *nm = (const char *)(m + *(u32 *)(m + names + 4 * i));
-		if ((hash_name(nm) & 0x7FFFFFFFu) != (want & 0x7FFFFFFFu))
-			continue;
-		u32 rva = *(u32 *)(m + funcs + 4 * (u32)*(u16 *)(m + ords + 2 * i));
-		if (rva >= exp_rva && rva < exp_rva + exp_size)
-			return resolve_forwarder((const char *)(m + rva), load, depth);
-		return m + rva;
-	}
-	return 0;
-}
-
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nfuncs = *(u32 *)(exp + 0x14);
-	u32 base = *(u32 *)(exp + 0x10);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	if (ord < base || ord - base >= nfuncs)
-		return 0;
-	u32 rva = *(u32 *)(m + funcs + 4 * (ord - base));
-	if (!rva)
-		return 0;
-	if (rva >= exp_rva && rva < exp_rva + exp_size)
-		return resolve_forwarder((const char *)(m + rva), load, depth);
-	return m + rva;
-}
-
- 
- 
- 
+using fs::FNV_OFFSET;
+using fs::FNV_PRIME;
+using fs::hash_name;
+using fs::hash_wide_n;
+using fs::find_loaded_module_hash;
+using fs::find_export_hash;
+using fs::find_export_ordinal;
 
 typedef struct {
 	u16 wProcessorArchitecture;
@@ -2028,6 +1639,7 @@ static u32 vm_vendor_from_ascii(const char *s)
 	char nb12[8];
 	char nb13[13];
 	char nb14[6];
+	char nb15[7];
 
 	if (!s)
 		return 0;
@@ -2045,6 +1657,8 @@ static u32 vm_vendor_from_ascii(const char *s)
 	if (acontains(s, (cs_18(nb11), nb11)) || acontains(s, (cs_19(nb12), nb12)) ||
 	    acontains(s, (cs_20(nb13), nb13)))
 		return ANTI_VM_HV_MICROSOFT;
+	if (acontains(s, (cs_72(nb15), nb15)))
+		return ANTI_VM_HV_CITRIX;
 	if (acontains(s, (cs_21(nb14), nb14)))
 		return ANTI_VM_HV_KVM;
 	return 0;
@@ -2166,6 +1780,21 @@ static u32 firmware_vm_vendor(VM_API *A)
 	return smbios_vm_vendor(A) | acpi_vm_vendor(A) | registry_bios_vendor(A);
 }
 
+static u32 vdi_vendor(VM_API *A)
+{	wchar_t wb0[16];
+	wchar_t wb1[33];
+	wchar_t wb2[35];
+
+	u32 v = 0;
+	if (reg_exists(A, HKLM_KEY, (ws_69(wb0), wb0)))
+		v |= ANTI_VM_HV_CITRIX;
+	if (reg_exists(A, HKLM_KEY, (ws_70(wb1), wb1)))
+		v |= ANTI_VM_HV_VDI;
+	if (reg_exists(A, HKLM_KEY, (ws_71(wb2), wb2)))
+		v |= ANTI_VM_HV_VDI;
+	return v;
+}
+
  
  
  
@@ -2284,18 +1913,18 @@ static u32 sandbox_dll_family(void)
 	u32 wants[4];
 	for (u32 i = 0; i < 4; i++)
 		wants[i] = hash_name(names[i]);
-	u8 *head = peb_ldr_head();
-	u8 *cur = *(u8 **)head;
+	u8 *head = fs::peb_ldr_head();
+	u8 *cur = fs::ldr_entry_next(head);
 	while (cur && cur != head) {
-		u16 len = ldr_entry_name_len(cur);
-		wchar_t *buf = ldr_entry_name_buf(cur);
+		u16 len = fs::ldr_entry_name_len(cur);
+		wchar_t *buf = fs::ldr_entry_name_buf(cur);
 		if (len >= 2 && buf) {
 			u32 h = hash_wide_n(buf, len / 2);
 			for (u32 i = 0; i < 4; i++)
 				if (h == wants[i])
-					return 6;
+					return 3;
 		}
-		cur = *(u8 **)cur;
+		cur = fs::ldr_entry_next(cur);
 	}
 	return 0;
 }
@@ -2358,12 +1987,12 @@ static u32 disk_gpu_family(VM_API *A)
 	               (ws_63(wb17), wb17), buf, 512) &&
 	    wcontains_any(buf, disk_bad, 8))
 		return 3;
-	const wchar_t *gpu_keys[4] = {
-		(ws_64(wb18), wb18),
-		(ws_65(wb19), wb19),
-		(ws_66(wb20), wb20),
-		(ws_67(wb21), wb21)
-	};
+	wchar_t *gpu_bufs[4] = { wb18, wb19, wb20, wb21 };
+	const wchar_t *gpu_keys[4];
+	for (u32 i = 0; i < 4; i++) {
+		ws_gpu_class_instance(gpu_bufs[i], i);
+		gpu_keys[i] = gpu_bufs[i];
+	}
 	for (u32 i = 0; i < 4; i++)
 		if (reg_string(A, HKLM_KEY, gpu_keys[i], (ws_68(wb22), wb22), buf, 512) &&
 		    wcontains_any(buf, gpu_bad, 8))
@@ -2451,14 +2080,19 @@ static void gate_combo_signals(ANTI_VM_RESULT *r)
 }
 
 static int default_whitelist(const ANTI_VM_RESULT *r, u32 hv_vendor,
-                             int hv_guest_key, int firmware_vm)
+                             int hv_guest_key, int firmware_vm,
+                             u32 vdi_vendor)
 {
 	if (r->hard)
 		return 0;
 	 
 	 
 	 
+	if (vdi_vendor && hv_vendor)
+		return 1;
 	if ((hv_vendor & ANTI_VM_HV_MICROSOFT) && !hv_guest_key && !firmware_vm)
+		return 1;
+	if (hv_vendor & ANTI_VM_HV_CITRIX)
 		return 1;
 	return 0;
 }
@@ -2501,6 +2135,10 @@ u32 anti_vm_score(ANTI_VM_RESULT *out)
 	}
 	r.family[ANTI_VM_FAM_FIRMWARE] = fw_w;
 
+	u32 vdi = vdi_vendor(&api);
+	if (vdi)
+		r.flags |= ANTI_VM_FLAG_VDI;
+
 	u32 hv_guest = 0;
 	r.family[ANTI_VM_FAM_REGISTRY] = registry_family(&api, &hv_guest);
 	if (hv_guest)
@@ -2531,11 +2169,13 @@ u32 anti_vm_score(ANTI_VM_RESULT *out)
 	}
 	r.score = total;
 	r.families = families;
-	r.hard = r.family[ANTI_VM_FAM_SANDBOX_DLL] ? 1 : 0;
+	 
+	 
+	r.hard = (r.family[ANTI_VM_FAM_SANDBOX_DLL] && families >= 3) ? 1 : 0;
 
-	int wl = default_whitelist(&r, ci.vendor,
+	int wl = default_whitelist(&r, ci.vendor | fw,
 	                           (r.flags & ANTI_VM_FLAG_HV_GUEST_KEY) != 0,
-	                           (r.flags & ANTI_VM_FLAG_FIRMWARE_VM) != 0);
+	                           (r.flags & ANTI_VM_FLAG_FIRMWARE_VM) != 0, vdi);
 	r.whitelisted = wl ? 1 : 0;
 	if (out)
 		*out = r;

@@ -39,7 +39,9 @@ enum {
 	ANTI_VM_HV_TCG = 1u << 3,
 	ANTI_VM_HV_MICROSOFT = 1u << 4,
 	ANTI_VM_HV_XEN = 1u << 5,
-	ANTI_VM_HV_PARALLELS = 1u << 6
+	ANTI_VM_HV_PARALLELS = 1u << 6,
+	ANTI_VM_HV_CITRIX = 1u << 7,
+	ANTI_VM_HV_VDI = 1u << 8
 };
 
  
@@ -47,8 +49,9 @@ enum {
 	ANTI_VM_FLAG_HYPERVISOR = 1u << 0,  
 	ANTI_VM_FLAG_HV_GUEST_KEY = 1u << 1,  
 	ANTI_VM_FLAG_FIRMWARE_VM = 1u << 2,  
-	ANTI_VM_FLAG_HV_INTERFACE = 1u << 3,  
-	ANTI_VM_FLAG_LOG_ONLY = 1u << 4
+	ANTI_VM_FLAG_HV_INTERFACE = 1u << 3,
+	ANTI_VM_FLAG_LOG_ONLY = 1u << 4,
+	ANTI_VM_FLAG_VDI = 1u << 5
 };
 
 typedef struct {

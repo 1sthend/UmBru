@@ -1,5 +1,7 @@
 #include "options.h"
 
+#include "option_schema.h"
+
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -57,38 +59,43 @@ bool parse_count(const std::string &text, int &value)
     return true;
 }
 
-const char *kHelp =
-    "usage: %s <input.exe> <output.exe> [options]\n"
-    "\n"
-    "protection:\n"
-    "  --import-protect        protect the import table (NXIT)\n"
-    "  --resource-protect      protect resources (NXRS)\n"
-    "  --resource-tree         protect the whole resource tree (implies --resource-protect)\n"
-    "  --private-iat           build a private IAT with per-slot keys\n"
-    "  --lzma                  LZMA-compress decoy section payloads\n"
-    "  --decoys N              number of decoy sections (default 8)\n"
-    "  --seed HEX              master key, 1..64 hex digits (default random)\n"
-    "  --stub PATH             stub blob (default build\\stub\\<arch>\\stub.bin)\n"
-    "  --stub-entry HEX        entry offset inside the stub blob\n"
-    "  --stub-tls-entry HEX    TLS entry offset inside the stub blob\n"
-    "  --stub-config HEX       stub config bits (bit0 = enforce, bit1 = region gate)\n"
-    "  --cfg-policy POLICY     guard CFG policy: remap, preserve, strict (default remap)\n"
-    "  --allow-tls             allow TLS callback chaining\n"
-    "  --integrity             build an NXIC integrity table\n"
-    "  --korean-gate           refuse to run outside Korea (region gate)\n"
-    "  --log-only              keep dynamic checks log-only (default: enforce)\n"
-    "  --fake-sections N       add N fake sections\n"
-    "  --guard                 arm PAGE_GUARD + VEH on a decoy section\n"
-    "  --keep-crt              keep CRT import descriptors\n"
-    "  --scrub-delay           scrub delay-load descriptors\n"
-    "\n"
-    "general:\n"
-    "  --analyze               analyze the input before protecting\n"
-    "  --verbose               echo every pipeline step\n"
-    "  --dry-run               print the resolved pipeline commands and JSON summary\n"
-    "  --help                  show this help\n";
-
+char *field_ptr(Options &options, std::size_t offset)
+{
+    return reinterpret_cast<char *>(&options) + offset;
 }
+
+bool choice_allowed(const OptionSpec &spec, const std::string &value)
+{
+    if (!spec.choices)
+        return true;
+    std::string list = spec.choices;
+    size_t start = 0;
+    while (start <= list.size()) {
+        size_t comma = list.find(',', start);
+        std::string item = list.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (value == item)
+            return true;
+        if (comma == std::string::npos)
+            break;
+        start = comma + 1;
+    }
+    return false;
+}
+
+const OptionSpec *find_spec(const std::string &arg)
+{
+    if (arg.size() < 3 || arg[0] != '-' || arg[1] != '-')
+        return nullptr;
+    std::string name = arg.substr(2);
+    for (unsigned i = 0; i < OPTION_SPEC_COUNT; i++) {
+        if (name == OPTION_SPECS[i].name)
+            return &OPTION_SPECS[i];
+    }
+    return nullptr;
+}
+
+}  // namespace
 
 ParseResult parse_options(int argc, char **argv, Options &options,
                           std::string &error)
@@ -96,112 +103,85 @@ ParseResult parse_options(int argc, char **argv, Options &options,
     std::vector<std::string> positional;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
-        if (arg == "--help" || arg == "-h" || arg == "/?") {
+        if (arg == "--help" || arg == "-h" || arg == "/?")
             return ParseResult::Help;
-        } else if (arg == "--import-protect") {
-            options.import_protect = true;
-        } else if (arg == "--resource-protect") {
-            options.resource_protect = true;
-        } else if (arg == "--resource-tree") {
-            options.resource_tree = true;
-            options.resource_protect = true;
-        } else if (arg == "--private-iat") {
-            options.private_iat = true;
-        } else if (arg == "--lzma") {
-            options.lzma = true;
-        } else if (arg == "--decoys") {
-            std::string value;
-            if (!take_value(argc, argv, i, "--decoys", value, error))
-                return ParseResult::Error;
-            if (!parse_count(value, options.decoys)) {
-                error = "invalid --decoys value: " + value;
+        const OptionSpec *spec = find_spec(arg);
+        if (spec == nullptr) {
+            if (!arg.empty() && arg[0] == '-') {
+                error = "unknown option: " + arg;
                 return ParseResult::Error;
             }
-        } else if (arg == "--seed") {
+            positional.push_back(arg);
+            continue;
+        }
+        switch (spec->kind) {
+        case OPT_FLAG:
+            *reinterpret_cast<bool *>(field_ptr(options, spec->field)) = true;
+            break;
+        case OPT_STRING:
+        case OPT_CHOICE: {
             std::string value;
-            if (!take_value(argc, argv, i, "--seed", value, error))
+            if (!take_value(argc, argv, i, arg.c_str(), value, error))
+                return ParseResult::Error;
+            if (!choice_allowed(*spec, value)) {
+                error = "invalid --" + std::string(spec->name) +
+                        " value: " + value;
+                return ParseResult::Error;
+            }
+            *reinterpret_cast<std::string *>(field_ptr(options,
+                                                       spec->field)) = value;
+            break;
+        }
+        case OPT_HEX: {
+            std::string value;
+            if (!take_value(argc, argv, i, arg.c_str(), value, error))
+                return ParseResult::Error;
+            unsigned parsed = 0;
+            if (!parse_unsigned(value, 16, parsed)) {
+                error = "invalid --" + std::string(spec->name) +
+                        " value: " + value;
+                return ParseResult::Error;
+            }
+            *reinterpret_cast<unsigned *>(field_ptr(options,
+                                                    spec->field)) = parsed;
+            if (spec->aux != OPTION_NO_AUX)
+                *reinterpret_cast<bool *>(field_ptr(options, spec->aux)) = true;
+            break;
+        }
+        case OPT_SEED: {
+            std::string value;
+            if (!take_value(argc, argv, i, arg.c_str(), value, error))
                 return ParseResult::Error;
             if (!valid_hex_key(value)) {
                 error = "invalid --seed value (1..64 hex digits): " + value;
                 return ParseResult::Error;
             }
-            options.seed = value;
-            options.have_seed = true;
-        } else if (arg == "--stub") {
-            if (!take_value(argc, argv, i, "--stub", options.stub, error))
-                return ParseResult::Error;
-        } else if (arg == "--stub-entry") {
-            std::string value;
-            if (!take_value(argc, argv, i, "--stub-entry", value, error))
-                return ParseResult::Error;
-            if (!parse_unsigned(value, 16, options.stub_entry)) {
-                error = "invalid --stub-entry value: " + value;
-                return ParseResult::Error;
-            }
-            options.have_stub_entry = true;
-        } else if (arg == "--stub-tls-entry") {
-            std::string value;
-            if (!take_value(argc, argv, i, "--stub-tls-entry", value, error))
-                return ParseResult::Error;
-            if (!parse_unsigned(value, 16, options.stub_tls_entry)) {
-                error = "invalid --stub-tls-entry value: " + value;
-                return ParseResult::Error;
-            }
-            options.have_stub_tls_entry = true;
-            options.allow_tls = true;
-        } else if (arg == "--stub-config") {
-            std::string value;
-            if (!take_value(argc, argv, i, "--stub-config", value, error))
-                return ParseResult::Error;
-            if (!parse_unsigned(value, 16, options.stub_config)) {
-                error = "invalid --stub-config value: " + value;
-                return ParseResult::Error;
-            }
-            options.have_stub_config = true;
-        } else if (arg == "--cfg-policy") {
-            if (!take_value(argc, argv, i, "--cfg-policy", options.cfg_policy,
-                            error))
-                return ParseResult::Error;
-            if (options.cfg_policy != "remap" &&
-                options.cfg_policy != "preserve" &&
-                options.cfg_policy != "strict") {
-                error = "invalid --cfg-policy value: " + options.cfg_policy;
-                return ParseResult::Error;
-            }
-        } else if (arg == "--allow-tls") {
-            options.allow_tls = true;
-        } else if (arg == "--integrity") {
-            options.integrity = true;
-        } else if (arg == "--korean-gate") {
-            options.korean_gate = true;
-        } else if (arg == "--log-only") {
-            options.log_only = true;
-        } else if (arg == "--fake-sections") {
-            std::string value;
-            if (!take_value(argc, argv, i, "--fake-sections", value, error))
-                return ParseResult::Error;
-            if (!parse_count(value, options.fake_sections)) {
-                error = "invalid --fake-sections value: " + value;
-                return ParseResult::Error;
-            }
-        } else if (arg == "--guard") {
-            options.guard = true;
-        } else if (arg == "--keep-crt") {
-            options.keep_crt = true;
-        } else if (arg == "--scrub-delay") {
-            options.scrub_delay = true;
-        } else if (arg == "--analyze") {
-            options.analyze = true;
-        } else if (arg == "--verbose") {
-            options.verbose = true;
-        } else if (arg == "--dry-run") {
-            options.dry_run = true;
-        } else if (!arg.empty() && arg[0] == '-') {
-            error = "unknown option: " + arg;
-            return ParseResult::Error;
-        } else {
-            positional.push_back(arg);
+            *reinterpret_cast<std::string *>(field_ptr(options,
+                                                       spec->field)) = value;
+            if (spec->aux != OPTION_NO_AUX)
+                *reinterpret_cast<bool *>(field_ptr(options, spec->aux)) = true;
+            break;
         }
+        case OPT_COUNT: {
+            std::string value;
+            if (!take_value(argc, argv, i, arg.c_str(), value, error))
+                return ParseResult::Error;
+            if (!parse_count(value,
+                             *reinterpret_cast<int *>(field_ptr(options,
+                                                                spec->field)))) {
+                error = "invalid --" + std::string(spec->name) +
+                        " value: " + value;
+                return ParseResult::Error;
+            }
+            break;
+        }
+        }
+        if (spec->extra == EXTRA_RESOURCE_PROTECT)
+            options.resource_protect = true;
+        else if (spec->extra == EXTRA_ALLOW_TLS)
+            options.allow_tls = true;
+        else if (spec->extra == EXTRA_LOG_ONLY)
+            options.log_only = true;
     }
     if (positional.size() > 2) {
         error = "unexpected argument: " + positional[2];
@@ -220,7 +200,21 @@ void print_help(const char *program)
     const char *slash = std::strrchr(name, '\\');
     if (slash)
         name = slash + 1;
-    std::printf(kHelp, name);
+    std::printf("usage: %s <input.exe> <output.exe> [options]\n", name);
+    for (int general = 0; general <= 1; general++) {
+        std::printf("\n%s:\n", general ? "general" : "protection");
+        for (unsigned i = 0; i < OPTION_SPEC_COUNT; i++) {
+            const OptionSpec &spec = OPTION_SPECS[i];
+            if (static_cast<int>(spec.general) != general)
+                continue;
+            std::string text = std::string("--") + spec.name;
+            if (spec.meta)
+                text += std::string(" ") + spec.meta;
+            std::printf("  %-24s%s\n", text.c_str(), spec.help);
+        }
+        if (general)
+            std::printf("  %-24s%s\n", "--help", "show this help");
+    }
 }
 
 std::string describe_options(const Options &options)
@@ -238,6 +232,8 @@ std::string describe_options(const Options &options)
         out << "integrity ";
     if (options.korean_gate)
         out << "korean-gate ";
+    if (options.enterprise)
+        out << "enterprise ";
     if (options.log_only)
         out << "log-only ";
     if (options.guard)

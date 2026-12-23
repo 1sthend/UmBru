@@ -117,8 +117,16 @@ de_sample_result de_step(de_engine *e, const de_signal *signals, de_u32 count)
     if (band == DE_RESP_TERMINATE && !r.hard && !hostile &&
         r.family_score[DE_FAM_INTEGRITY] == 0)
         band = DE_RESP_DEGRADE;
-    if (r.hard && band < e->cfg.hard_floor)
-        band = e->cfg.hard_floor;
+    if (r.hard && band < e->cfg.hard_floor) {
+        de_u8 floor = e->cfg.hard_floor;
+         
+         
+         
+        if (floor > DE_RESP_DEGRADE && r.families < e->cfg.min_families &&
+            r.family_score[DE_FAM_INTEGRITY] == 0)
+            floor = DE_RESP_DEGRADE;
+        band = floor;
+    }
     r.band = band;
 
      

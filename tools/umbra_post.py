@@ -17,16 +17,29 @@ import umbra_crypto
 import fingerprint
 
 SLOT_NXIC = 0x404
+SLOT_CONFIG = 0x40C
+STUB_CONFIG_INTEGRITY = 1 << 2
 SLOT_GUARD = 0x41C
 SLOT_GUARD_SIZE = 0x420
 SLOT_MARKER = 0x424
+SLOT_GUARD2 = 0x428
+SLOT_GUARD2_SIZE = 0x42C
+SLOT_GUARD3 = 0x430
+SLOT_GUARD3_SIZE = 0x434
+SLOT_GUARD_MASK = 0x438
+SLOT_ENTRY = 0x3F8
 SLOT_TABLE = 0x3FC
+SLOT_CONFIG = 0x40C
 SLOT_BLOCK_START = 0x3F8
-SLOT_BLOCK_END = 0x440
+SLOT_DATA_END = 0x440
+SLOT_BLOCK_END = 0x460
 ENTRY_BODY = 0x3F4
+CONFIG_GUARD = 1 << 3
+GUARD_MAX_REGION_PAGES = 8
+NXIT_HEADER = 44
+NXIT_RECORD = 16
 NXIC_REC_DYNAMIC = 0x80000000
 NXIC_MAX_DYNAMIC = 8
-ABS_MAGIC = 0x3152584E
 SCN_RX = 0x60000020
 SCN_RW = 0x40000040
 LEGACY_MARKER = b".nx"
@@ -123,16 +136,92 @@ def apply_lzma(data, marker):
     return changed
 
 
+def nxit_iat_slots(data, pe, table_rva):
+    """IAT RVAs recorded in the NXIT side table (header 44, records 16)."""
+    off = pe_tools.rva_to_off(pe, table_rva, NXIT_HEADER)
+    if off is None or off + NXIT_HEADER > len(data):
+        return []
+    count = struct.unpack_from("<I", data, off + 8)[0]
+    if count == 0 or count > 0x10000:
+        return []
+    if off + NXIT_HEADER + NXIT_RECORD * count > len(data):
+        return []
+    return [struct.unpack_from("<I", data,
+                               off + NXIT_HEADER + NXIT_RECORD * i + 8)[0]
+            for i in range(count)]
+
+
+def guard_span(slots, max_pages=GUARD_MAX_REGION_PAGES):
+    """Page span covering the hottest IAT page cluster."""
+    if not slots:
+        return None
+    pages = {}
+    for rva in slots:
+        page = rva & ~0xFFF
+        pages[page] = pages.get(page, 0) + 1
+    lo, hi = min(pages), max(pages) + 0x1000
+    if (hi - lo) >> 12 > max_pages:
+        hot = max(pages, key=lambda page: (pages[page], -page))
+        lo, hi = hot, hot + 0x1000
+    return lo, hi - lo
+
+
 def apply_guard(data, stub_entry, marker):
     pe = pe_tools.parse(data)
-    target = next((section for section in decoys(pe, marker)
-                   if section["vs"] >= 0x1000), None)
-    if target is None:
-        raise SystemExit("--guard: no decoy section large enough")
+    targets = [section for section in decoys(pe, marker)
+               if section["vs"] >= 0x1000]
     entry = stub_entry_offset(pe, stub_entry)
-    set_slot(data, entry, SLOT_GUARD, target["va"])
-    set_slot(data, entry, SLOT_GUARD_SIZE, target["vs"])
-    return target
+    regions = []
+
+    def overlaps(rva, size):
+        return any(rva < r + s and r < rva + size for _, r, s in regions)
+
+    def add(index, label, rva, size):
+        if not rva or size <= 0 or rva >= pe["size_of_image"]:
+            return False
+        size = min(size, pe["size_of_image"] - rva)
+        if overlaps(rva, size):
+            return False
+        regions.append((label, rva, size))
+        return True
+
+    armed = {}
+    if targets:
+        start = min(section["va"] for section in targets)
+        end = max(section["va"] + section["vs"] for section in targets)
+        if add(0, "decoy", start, end - start):
+            armed[0] = regions[-1]
+    stub = find_stub(pe, stub_entry)
+    words = slot_words(data, stub, stub_entry) if stub else []
+    if words:
+        # OEP page: the entry itself is the plaintext the guard hides.
+        # Slot 0x3F8 is the encoded OEP delta, not a plain RVA (i3).
+        try:
+            oep = slot_codec.get_entry(data, entry, pe["entry"]) or 0
+        except ValueError:
+            raise SystemExit("--guard: OEP slot tag mismatch")
+        if oep and add(1, "oep", oep & ~0xFFF, 0x1000):
+            armed[1] = regions[-1]
+        # IAT pages: every import slot recorded in NXIT.
+        table = slot_value(words, SLOT_TABLE)
+        if table:
+            span = guard_span(nxit_iat_slots(data, pe, table))
+            if span and add(2, "iat", span[0], span[1]):
+                armed[2] = regions[-1]
+    slot_of = {0: (SLOT_GUARD, SLOT_GUARD_SIZE),
+               1: (SLOT_GUARD2, SLOT_GUARD2_SIZE),
+               2: (SLOT_GUARD3, SLOT_GUARD3_SIZE)}
+    mask = 0
+    for index, (_, rva, size) in armed.items():
+        set_slot(data, entry, slot_of[index][0], rva)
+        set_slot(data, entry, slot_of[index][1], size)
+        mask |= 1 << index
+    if not mask:
+        raise SystemExit("--guard: no region to guard")
+    set_slot(data, entry, SLOT_GUARD_MASK, mask)
+    config = slot_value(words, SLOT_CONFIG) if words else 0
+    set_slot(data, entry, SLOT_CONFIG, config | CONFIG_GUARD)
+    return regions
 
 
 def entry_body_bytes(data, pe, stub, stub_entry, fp):
@@ -184,7 +273,7 @@ def complement(size, excluded):
     return spans
 
 
-def stub_regions(data, pe, stub, stub_entry, bss, key):
+def stub_regions(data, pe, stub, stub_entry, bss, key, abs_magic):
     """Static NXIC regions over .stub0.
 
     Everything is covered except:
@@ -208,7 +297,7 @@ def stub_regions(data, pe, stub, stub_entry, bss, key):
                      min(stub_entry + SLOT_BLOCK_END, vs)))
     if not pe["pe32p"]:
         excluded.append((0, min(0x1000, vs)))
-    if vs >= 12 and struct.unpack_from("<I", raw, 0)[0] == ABS_MAGIC:
+    if vs >= 12 and struct.unpack_from("<I", raw, 0)[0] == abs_magic:
         count = struct.unpack_from("<I", raw, 4)[0]
         if count <= (vs - 12) // 8:
             for i in range(count):
@@ -228,17 +317,24 @@ def apply_integrity(data, stub_entry, key, fp, names, bss=None):
         raise SystemExit("stub entry body is outside the stub section")
     base_rva = stub["va"] + stub_entry
     raw = stub["rp"] + stub_entry
+    # Mark the build as carrying NXIC before the slot block is hashed below:
+    # the stub then treats a missing/invalid table as fatal (enforce) or as a
+    # capped hard signal (log-only) instead of silently disabling integrity.
+    cfg = slot_codec.get_slot(data, raw, SLOT_CONFIG)
+    slot_codec.set_slot(data, raw, SLOT_CONFIG, cfg | STUB_CONFIG_INTEGRITY)
     words = slot_words(data, stub, stub_entry)
-    regions = stub_regions(data, pe, stub, stub_entry, bss, key)
+    regions = stub_regions(data, pe, stub, stub_entry, bss, key,
+                           fp["abs_magic"])
     if not regions:
         # No stub layout metadata: keep the original entry-body scope.
         regions = [(base_rva, ENTRY_BODY,
                     integrity_tool.hash_region(
                         entry_body_bytes(data, pe, stub, stub_entry, fp), key))]
-    # Slot block: everything except the NXIC slot itself (written after the
-    # table is built).  Covers OEP/table/TLS/region/guard/config words.
+    # Slot block data words: everything except the NXIC slot itself (written
+    # after the table is built) and the MAC tag (it covers the NXIC slot, so
+    # hashing it here would be circular; the slot MAC protects it instead).
     for lo, hi in ((SLOT_BLOCK_START, SLOT_NXIC),
-                   (SLOT_NXIC + 4, SLOT_BLOCK_END)):
+                   (SLOT_NXIC + 4, SLOT_DATA_END)):
         regions.append((base_rva + lo, hi - lo,
                         integrity_tool.hash_region(
                             bytes(data[raw + lo:raw + hi]), key)))
@@ -332,10 +428,10 @@ def main(argv):
         changed = apply_lzma(data, marker)
         print("lzma: %d decoy sections re-encoded" % changed)
     if args.guard:
-        target = apply_guard(data, args.stub_entry, marker)
-        print("guard: %s RVA 0x%X size 0x%X" %
-              (target["name"].rstrip(b"\0").decode(), target["va"],
-               target["vs"]))
+        regions = apply_guard(data, args.stub_entry, marker)
+        print("guard: %d regions (%s)" % (
+            len(regions),
+            ", ".join("%s RVA 0x%X size 0x%X" % item for item in regions)))
     if args.integrity:
         table_rva = apply_integrity(data, args.stub_entry, key, fp, names, bss)
         print("integrity: NXIC RVA 0x%X" % table_rva)

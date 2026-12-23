@@ -29,6 +29,12 @@
 #include <intrin.h>
 
 #include "region_check.h"
+#include "freestanding.h"
+
+using fs::FNV_OFFSET;
+using fs::FNV_PRIME;
+using fs::hash_name;
+using fs::hash_wide_n;
 
 typedef unsigned long long u64;
 typedef long long i64;
@@ -37,9 +43,6 @@ typedef int i32;
 typedef unsigned short u16;
 typedef unsigned char u8;
 typedef wchar_t wchar;
-
-#define FNV_OFFSET 0x811C9DC5u
-#define FNV_PRIME 0x01000193u
 
 #define HKEY_CURRENT_USER ((void *)(u64)0x80000001ULL)
 #define HKEY_LOCAL_MACHINE ((void *)(u64)0x80000002ULL)
@@ -57,35 +60,6 @@ typedef void *(__stdcall *tLoadLibraryA)(const char *);
  
  
 
-static u32 fnv_step(u32 h, u8 c)
-{
-	if (c >= 'A' && c <= 'Z')
-		c = (u8)(c + 32);
-	return (h ^ c) * FNV_PRIME;
-}
-
-static u32 hash_name(const char *s)
-{
-	u32 h = FNV_OFFSET;
-	while (*s)
-		h = fnv_step(h, (u8)*s++);
-	return h;
-}
-
-static u32 hash_wide_n(const wchar *w, u32 n)
-{
-	u32 h = FNV_OFFSET;
-	for (u32 i = 0; i < n; i++) {
-		wchar c = w[i];
-		if (c > 0xFF)
-			c = '?';
-		h = fnv_step(h, (u8)c);
-	}
-	return h;
-}
-
- 
- 
 static u32 hash_wide(const wchar *w)
 {
 	u32 h = FNV_OFFSET;
@@ -98,148 +72,8 @@ static u32 hash_wide(const wchar *w)
 	return h;
 }
 
-#if defined(_M_X64) || defined(_M_AMD64)
-#define IS64 1
-#else
-#define IS64 0
-#endif
-
-#if IS64
-#define PEB_PTR() ((u8 *)__readgsqword(0x60))
-#else
-#define PEB_PTR() ((u8 *)__readfsdword(0x30))
-#endif
-
-static void *find_loaded_module_hash(u32 want)
-{
-	u8 *peb = PEB_PTR();
-#if IS64
-	u8 *ldr = *(u8 **)(peb + 0x18);
-	u8 *head = ldr + 0x10;
-#else
-	u8 *ldr = *(u8 **)(peb + 0x0C);
-	u8 *head = ldr + 0x0C;
-#endif
-	u8 *cur = *(u8 **)head;
-	while (cur && cur != head) {
-#if IS64
-		u8 *base = *(u8 **)(cur + 0x30);
-		u16 len = *(u16 *)(cur + 0x58);
-		wchar *buf = *(wchar **)(cur + 0x60);
-#else
-		u8 *base = *(u8 **)(cur + 0x18);
-		u16 len = *(u16 *)(cur + 0x2C);
-		wchar *buf = *(wchar **)(cur + 0x30);
-#endif
-		if (base && len >= 2 && buf && hash_wide_n(buf, len / 2) == want)
-			return base;
-		cur = *(u8 **)cur;
-	}
-	return 0;
-}
-
-#if IS64
-#define EXPORT_DIR_OFF 0x88
-#else
-#define EXPORT_DIR_OFF 0x78
-#endif
-
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth);
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth);
-
-static void *resolve_forwarder(const char *fwd, tLoadLibraryA load, int depth)
-{
-	if (!fwd || depth >= 8)
-		return 0;
-	char dll[64];
-	u32 n = 0;
-	while (fwd[n] && fwd[n] != '.' && n < 63) {
-		dll[n] = fwd[n];
-		n++;
-	}
-	dll[n] = 0;
-	const char *fn = fwd + n;
-	if (*fn == '.')
-		fn++;
-	void *mod = find_loaded_module_hash(hash_name(dll));
-	if (!mod && load)
-		mod = load(dll);
-	if (!mod)
-		return 0;
-	if (*fn == '#') {
-		u32 ord = 0;
-		fn++;
-		while (*fn >= '0' && *fn <= '9')
-			ord = ord * 10 + (u32)(*fn++ - '0');
-		return find_export_ordinal(mod, ord, load, depth + 1);
-	}
-	return find_export_hash(mod, hash_name(fn), load, depth + 1);
-}
-
-static void *find_export_hash(void *module, u32 want, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nnames = *(u32 *)(exp + 0x18);
-	u32 names = *(u32 *)(exp + 0x20);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	u32 ords = *(u32 *)(exp + 0x24);
-	for (u32 i = 0; i < nnames; i++) {
-		const char *nm = (const char *)(m + *(u32 *)(m + names + 4 * i));
-		if ((hash_name(nm) & 0x7FFFFFFFu) != (want & 0x7FFFFFFFu))
-			continue;
-		u32 rva = *(u32 *)(m + funcs + 4 * (u32)*(u16 *)(m + ords + 2 * i));
-		if (rva >= exp_rva && rva < exp_rva + exp_size)
-			return resolve_forwarder((const char *)(m + rva), load, depth);
-		return m + rva;
-	}
-	return 0;
-}
-
-static void *find_export_ordinal(void *module, u32 ord, tLoadLibraryA load, int depth)
-{
-	if (!module || depth > 8)
-		return 0;
-	u8 *m = (u8 *)module;
-	u32 nt = *(u32 *)(m + 0x3c);
-	u32 exp_rva = *(u32 *)(m + nt + EXPORT_DIR_OFF);
-	if (!exp_rva)
-		return 0;
-	u32 exp_size = *(u32 *)(m + nt + EXPORT_DIR_OFF + 4);
-	u8 *exp = m + exp_rva;
-	u32 nfuncs = *(u32 *)(exp + 0x14);
-	u32 base = *(u32 *)(exp + 0x10);
-	u32 funcs = *(u32 *)(exp + 0x1c);
-	if (ord < base || ord - base >= nfuncs)
-		return 0;
-	u32 rva = *(u32 *)(m + funcs + 4 * (ord - base));
-	if (!rva)
-		return 0;
-	if (rva >= exp_rva && rva < exp_rva + exp_size)
-		return resolve_forwarder((const char *)(m + rva), load, depth);
-	return m + rva;
-}
-
-static void *find_module(const char *name)
-{
-	return find_loaded_module_hash(hash_name(name));
-}
-
-static void *find_export(void *module, const char *name, tLoadLibraryA load, int depth)
-{
-	return find_export_hash(module, hash_name(name), load, depth);
-}
-
- 
- 
- 
+using fs::find_module;
+using fs::find_export;
 
 static u32 wstr_len(const wchar *s)
 {

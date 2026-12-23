@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 
+import option_schema
 import umbra_crypto
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,38 +47,31 @@ def module_available(name):
     return importlib.util.find_spec(name) is not None
 
 
+def add_schema_arguments(ap):
+    for spec in option_schema.OPTIONS:
+        kwargs = {"help": spec["help"]}
+        if spec["meta"]:
+            kwargs["metavar"] = spec["meta"]
+        if spec["kind"] == "flag":
+            kwargs["action"] = "store_true"
+        elif spec["kind"] == "count":
+            kwargs["type"] = int
+            kwargs["default"] = spec["default"]
+        elif spec["kind"] == "choice":
+            kwargs["choices"] = spec["choices"]
+            kwargs["default"] = spec["default"]
+        else:
+            kwargs["default"] = spec["default"]
+        ap.add_argument("--" + spec["name"], **kwargs)
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(
         prog="pipeline.py",
         description="Umbra protection pipeline driver")
     ap.add_argument("input")
     ap.add_argument("output")
-    ap.add_argument("--import-protect", action="store_true")
-    ap.add_argument("--resource-protect", action="store_true")
-    ap.add_argument("--resource-tree", action="store_true")
-    ap.add_argument("--private-iat", action="store_true")
-    ap.add_argument("--lzma", action="store_true")
-    ap.add_argument("--decoys", type=int, default=8)
-    ap.add_argument("--seed", default=None)
-    ap.add_argument("--stub", default=None)
-    ap.add_argument("--stub-entry", default=None)
-    ap.add_argument("--stub-tls-entry", default=None)
-    ap.add_argument("--stub-config", default=None,
-                    help="stub config bits (bit0 = enforce, bit1 = region gate)")
-    ap.add_argument("--cfg-policy", default="remap",
-                    choices=("remap", "preserve", "strict"))
-    ap.add_argument("--allow-tls", action="store_true")
-    ap.add_argument("--integrity", action="store_true")
-    ap.add_argument("--korean-gate", action="store_true")
-    ap.add_argument("--log-only", action="store_true",
-                    help="keep dynamic checks log-only (default: enforce)")
-    ap.add_argument("--fake-sections", type=int, default=0)
-    ap.add_argument("--guard", action="store_true")
-    ap.add_argument("--keep-crt", action="store_true")
-    ap.add_argument("--scrub-delay", action="store_true")
-    ap.add_argument("--analyze", action="store_true")
-    ap.add_argument("--verbose", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
+    add_schema_arguments(ap)
     args = ap.parse_args(argv)
     if args.resource_tree:
         args.resource_protect = True
@@ -87,6 +81,8 @@ def parse_args(argv):
         ap.error("--fake-sections must be >= 0")
     if args.allow_tls and not args.stub_tls_entry:
         ap.error("--allow-tls requires --stub-tls-entry")
+    if args.enterprise:
+        args.log_only = True
     return args
 
 
@@ -171,6 +167,11 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, key):
         delta = stub_symbols["checkpoint_thread"]
         argv += ["--thread-start",
                  "stub+0x%X" % delta if delta >= 0 else "stub-0x%X" % -delta]
+    if args.guard and "guard_veh" in stub_symbols:
+        # the VEH is called indirectly by ntdll: it must be a CFG target
+        delta = stub_symbols["guard_veh"]
+        argv += ["--cfg-target",
+                 "stub+0x%X" % delta if delta >= 0 else "stub-0x%X" % -delta]
     if args.allow_tls:
         argv.append("--allow-tls")
     if args.keep_crt:
@@ -218,26 +219,8 @@ def summary(args, arch, stub, stub_entry, key, stages):
         "seed": hex_key(key),
         "stub": stub,
         "stub_entry": hex(stub_entry) if stub_entry is not None else None,
-        "options": {
-            "import_protect": args.import_protect,
-            "resource_protect": args.resource_protect,
-            "resource_tree": args.resource_tree,
-            "private_iat": args.private_iat,
-            "lzma": args.lzma,
-            "decoys": args.decoys,
-            "cfg_policy": args.cfg_policy,
-            "allow_tls": args.allow_tls,
-            "stub_tls_entry": args.stub_tls_entry,
-            "stub_config": args.stub_config,
-            "integrity": args.integrity,
-            "korean_gate": args.korean_gate,
-            "log_only": args.log_only,
-            "fake_sections": args.fake_sections,
-            "guard": args.guard,
-            "keep_crt": args.keep_crt,
-            "scrub_delay": args.scrub_delay,
-            "analyze": args.analyze,
-        },
+        "options": {spec["dest"]: getattr(args, spec["dest"])
+                    for spec in option_schema.OPTIONS if spec["summary"]},
         "stages": [
             {"name": item["name"],
              "command": [os.path.basename(item["argv"][0])] + item["argv"][1:],

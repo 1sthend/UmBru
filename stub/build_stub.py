@@ -59,14 +59,14 @@ ABS_HEADER = 12
 
 
 
-SLOT_OFFSETS = (0x3F4, 0x3F8, 0x3FC, 0x400, 0x404, 0x408, 0x40C, 0x410,
-                0x414, 0x418, 0x41C, 0x420, 0x440)
+SLOT_OFFSETS = tuple(range(0x3F4, 0x460, 4)) + (0x460,)
 
 # Symbols whose offsets (relative to stub_entry) are written to the meta file
 # so the packer can register them (e.g. the checkpoint thread start in GFIDS).
 META_SYMBOLS = {"checkpoint_thread": ("checkpoint_thread",
                                       "_checkpoint_thread@4"),
-                "stub_tls_entry": ("stub_tls_entry", "_stub_tls_entry@12")}
+                "stub_tls_entry": ("stub_tls_entry", "_stub_tls_entry@12"),
+                "guard_veh": ("guard_veh", "_guard_veh@4")}
 
 
 class ObjError(Exception):

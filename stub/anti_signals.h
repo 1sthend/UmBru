@@ -66,9 +66,10 @@ extern "C" void *as_find_module(u32 dll_hash);
 #define AD_W_WINDOW        3  
 #define AD_W_WINDOW_WEAK   1  
 #define AD_W_PROCESS       3  
-#define AD_W_HIDDEN_THREAD 3  
-#define AD_W_HANDLE        4  
-#define AD_W_HANDLE_READ   2  
+  
+#define AD_W_HIDDEN_THREAD 2  
+#define AD_W_HANDLE        2  
+#define AD_W_HANDLE_READ   1  
 
  
  
@@ -104,9 +105,28 @@ static __forceinline int ad_decide(int score)
  
  
 
- 
- 
- 
-int run_antidebug_checks(void *kernel32, void *ntdll);
+  
+  
+  
+/* Persistent scratch for the checkpoint thread: the system handle table
+ * buffer is sized once and reused across ticks, and the object type indexes
+ * learned from the first query let later ticks skip non process/thread
+ * handles before DuplicateHandle. */
+typedef struct {
+	void *buf;
+	u32 cap;
+	u32 process_type;
+	u32 thread_type;
+	u32 types_known;
+} AD_SCRATCH;
+
+/* The startup phase only runs the cheap in-process checks (DRx, timing);
+ * the deferred phase runs the window/process/thread/handle scans plus the
+ * fast ones. */
+#define AD_PHASE_STARTUP 1u
+#define AD_PHASE_CHECKPOINT 2u
+
+int run_antidebug_checks(void *kernel32, void *ntdll, u32 phase,
+                         AD_SCRATCH *scratch);
 
 #endif  

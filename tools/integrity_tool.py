@@ -5,6 +5,7 @@ record carries a full HMAC-SHA256 tag.  Keep in sync with
 stub/integrity.cpp and stub/umbra_crypto.h.
 """
 import argparse
+import hmac
 import struct
 import sys
 
@@ -13,8 +14,9 @@ import umbra_crypto
 M32 = 0xFFFFFFFF
 
 NXIC_TAG = b"NXIC"
-NXIC_VERSION = 2
-NXIC_HEADER_SIZE = 44
+NXIC_HDR_TAG = b"NXIC-HDR"
+NXIC_VERSION = 3
+NXIC_HEADER_SIZE = 76
 NXIC_RECORD_SIZE = 40
 NXIC_KEY_SIZE = 32
 NXIC_TAG_SIZE = 32
@@ -30,15 +32,24 @@ def nxic_magic(key):
     return umbra_crypto.hmac_sha256(key, NXIC_TAG)[:4]
 
 
+def header_tag(key, magic, version, reserved, count):
+    """Self-hash of the NXIC header; keep in sync with stub/integrity.cpp."""
+    message = (NXIC_HDR_TAG + bytes(magic) +
+               struct.pack("<HHI", version, reserved, count))
+    return umbra_crypto.hmac_sha256(key, message)
+
+
 def build_table(key, regions):
     key = bytes(key)
     if len(key) != NXIC_KEY_SIZE:
         raise ValueError("NXIC key must be 32 bytes")
     regions = list(regions)
+    magic = nxic_magic(key)
     out = bytearray()
-    out += nxic_magic(key)
+    out += magic
     out += struct.pack("<HHI", NXIC_VERSION, 0, len(regions))
     out += key
+    out += header_tag(key, magic, NXIC_VERSION, 0, len(regions))
     for rva, size, expected in regions:
         if len(expected) != NXIC_TAG_SIZE:
             raise ValueError("NXIC tag must be 32 bytes")
@@ -51,12 +62,17 @@ def parse_table(blob):
     blob = bytes(blob)
     if len(blob) < NXIC_HEADER_SIZE:
         raise ValueError("bad NXIC size")
+    magic = blob[:4]
     version, reserved, count = struct.unpack_from("<HHI", blob, 4)
     key = blob[12:44]
-    if blob[:4] != nxic_magic(key):
+    tag = blob[44:76]
+    if magic != nxic_magic(key):
         raise ValueError("bad NXIC magic")
     if version != NXIC_VERSION or reserved != 0:
         raise ValueError("unsupported NXIC version/reserved")
+    if not hmac.compare_digest(tag, header_tag(key, magic, version, reserved,
+                                              count)):
+        raise ValueError("bad NXIC header self-hash")
     if len(blob) < NXIC_HEADER_SIZE + count * NXIC_RECORD_SIZE:
         raise ValueError("NXIC truncated: count exceeds buffer")
     regions = []
@@ -162,8 +178,15 @@ def selftest():
     tampered[101] ^= 0xFF
     check("verify patched", verify_table(blob, tampered) == 1)
     check("verify bad magic", verify_table(b"XXXX" + blob[4:], image) == -1)
-    check("verify wrong key",
-          verify_table(blob[:12] + bytes(32) + blob[44:], image) == -1)
+    wrong_key = bytearray(blob)
+    wrong_key[12] ^= 0xFF
+    check("verify wrong key", verify_table(bytes(wrong_key), image) == -1)
+    zeroed = bytearray(blob)
+    zeroed[:NXIC_HEADER_SIZE] = bytes(NXIC_HEADER_SIZE)
+    check("verify zeroed header", verify_table(bytes(zeroed), image) == -1)
+    edited = bytearray(blob)
+    struct.pack_into("<I", edited, 8, 0)  # count -> 0 would disable regions
+    check("verify edited count", verify_table(bytes(edited), image) == -1)
     return 0 if ok else 1
 
 

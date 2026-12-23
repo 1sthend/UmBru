@@ -1,5 +1,6 @@
 
 
+import argparse
 import os
 import random
 import struct
@@ -7,10 +8,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import import_protect
+import pe_common
 import resource_protect
 import slot_codec
 import umbra_crypto
 import fingerprint
+from pe_common import align
 
 SECTION_ALIGN = 0x1000
 SCN_RX = 0x60000020
@@ -145,10 +148,6 @@ def parse(d):
     return pe
 
 
-def align(v, a):
-    return (v + a - 1) & ~(a - 1)
-
-
 def rva_to_off(pe, rva, size=1):
     for s in pe["sections"]:
         if s["rp"] and s["va"] <= rva and rva + size <= s["va"] + max(s["vs"], s["rs"]):
@@ -167,8 +166,11 @@ def nxit_iat_slots(d, pe, table_rva):
     key = bytes(d[off + 12:off + 44])
     if magic != import_protect.nxit_magic(key) or ver != 1 or count > 4096:
         return set()
-    return {struct.unpack_from("<I", d, off + 44 + 16 * i + 8)[0]
-            for i in range(count)}
+    slots = set()
+    for i in range(count):
+        rkey = import_protect.record_key(key, i)
+        slots.add(struct.unpack_from("<I", d, off + 44 + 12 * i + 8)[0] ^ rkey)
+    return slots
 
 
 def plan_iat_split(sections, slots, names):
@@ -639,86 +641,73 @@ def decoy_stream_key(key, rva, size):
                                           size & 0xFFFFFFFF))
 
 
+def decoy_payloads(master, count):
+    """Deterministic plaintext of the decoy sections, in section order.
+
+    The payload stream has its own RNG domain so it does not depend on how
+    many random draws the naming or the rest of the pipeline made first.
+    """
+    rng = random.Random(bytes(master) + b"UMBRA-DECOY-PAYLOAD")
+    return [bytes(rng.getrandbits(8) for _ in range(0x1000))
+            for _ in range(count)]
+
+
 def encrypt(payload, key, rva, size):
     stream = umbra_crypto.chacha20_xor(payload, decoy_stream_key(key, rva, size))
     return bytes(struct.pack("<I", key) + stream)
 
 
-def main():
-    argv = sys.argv[1:]
-    stub_path = None
-    stub32_path = None
-    stub_entry = None
-    stub_tls_entry = 0
-    do_imports = False
-    do_resources = False
-    nxit_seed = None
-    stub_config = 0
-    if "--stub-config" in argv:
-        i = argv.index("--stub-config")
-        stub_config = int(argv[i + 1], 16) & 0xFFFFFFFF
-        del argv[i:i + 2]
-    if "--stub" in argv:
-        i = argv.index("--stub")
-        stub_path = argv[i + 1]
-        del argv[i:i + 2]
-    if "--stub32" in argv:
-        i = argv.index("--stub32")
-        stub32_path = argv[i + 1]
-        del argv[i:i + 2]
-    if "--stub-entry" in argv:
-        i = argv.index("--stub-entry")
-        stub_entry = int(argv[i + 1], 16)
-        del argv[i:i + 2]
-    if "--stub-tls-entry" in argv:
-        i = argv.index("--stub-tls-entry")
-        stub_tls_entry = int(argv[i + 1], 16)
-        del argv[i:i + 2]
-    cfg_policy = "remap"
-    if "--cfg-policy" in argv:
-        i = argv.index("--cfg-policy")
-        cfg_policy = argv[i + 1]
-        del argv[i:i + 2]
-        if cfg_policy not in ("remap", "preserve", "strict"):
-            print("--cfg-policy must be remap, preserve or strict")
-            return 1
-    cfg_targets, thread_starts, callbacks = [], [], []
-    for option, dest in (("--cfg-target", cfg_targets),
-                         ("--thread-start", thread_starts),
-                         ("--callback", callbacks)):
-        while option in argv:
-            i = argv.index(option)
-            dest.append(argv[i + 1])
-            del argv[i:i + 2]
-    if "--import-protect" in argv:
-        do_imports = True
-        argv.remove("--import-protect")
-    if "--resource-protect" in argv:
-        do_resources = True
-        argv.remove("--resource-protect")
-    if "--seed" in argv:
-        i = argv.index("--seed")
-        nxit_seed = umbra_crypto.parse_key(argv[i + 1])
-        del argv[i:i + 2]
-    fp_path = None
-    if "--fp" in argv:
-        i = argv.index("--fp")
-        fp_path = argv[i + 1]
-        del argv[i:i + 2]
-    allow_tls_flag = "--allow-tls" in argv
-    if allow_tls_flag:
-        argv.remove("--allow-tls")
-    keep_crt = "--keep-crt" in argv
-    if keep_crt:
-        argv.remove("--keep-crt")
-    scrub_delay = "--scrub-delay" in argv
-    if scrub_delay:
-        argv.remove("--scrub-delay")
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        prog="inflate_sections.py",
+        description="Inject the stub, decoy sections and NXIT/NXRS tables")
+    ap.add_argument("src")
+    ap.add_argument("dst")
+    ap.add_argument("want", nargs="?", type=int, default=32,
+                    help="number of decoy sections (default 32)")
+    ap.add_argument("seed_pos", nargs="?", metavar="seed",
+                    help="master seed (overrides --seed)")
+    ap.add_argument("--stub")
+    ap.add_argument("--stub32")
+    ap.add_argument("--stub-entry", type=lambda t: int(t, 16))
+    ap.add_argument("--stub-tls-entry", type=lambda t: int(t, 16), default=0)
+    ap.add_argument("--stub-config", type=lambda t: int(t, 16), default=0)
+    ap.add_argument("--cfg-policy", choices=("remap", "preserve", "strict"),
+                    default="remap")
+    ap.add_argument("--cfg-target", action="append", default=[])
+    ap.add_argument("--thread-start", action="append", default=[])
+    ap.add_argument("--callback", action="append", default=[])
+    ap.add_argument("--import-protect", action="store_true")
+    ap.add_argument("--resource-protect", action="store_true")
+    ap.add_argument("--seed")
+    ap.add_argument("--fp")
+    ap.add_argument("--allow-tls", action="store_true")
+    ap.add_argument("--keep-crt", action="store_true")
+    ap.add_argument("--scrub-delay", action="store_true")
+    return ap.parse_args(argv)
 
-    src, dst = argv[0], argv[1]
-    want = int(argv[2]) if len(argv) > 2 else 32
-    if len(argv) > 3:
-        nxit_seed = umbra_crypto.parse_key(argv[3])
+
+def main():
+    args = parse_args(sys.argv[1:])
+    src, dst, want = args.src, args.dst, args.want
+    stub_path = args.stub
+    stub32_path = args.stub32
+    stub_entry = args.stub_entry
+    stub_tls_entry = args.stub_tls_entry
+    do_imports = args.import_protect
+    do_resources = args.resource_protect
+    stub_config = args.stub_config & 0xFFFFFFFF
+    cfg_policy = args.cfg_policy
+    cfg_targets = args.cfg_target
+    thread_starts = args.thread_start
+    callbacks = args.callback
+    fp_path = args.fp
+    allow_tls_flag = args.allow_tls
+    keep_crt = args.keep_crt
+    scrub_delay = args.scrub_delay
+    nxit_seed = umbra_crypto.parse_key(args.seed) if args.seed else None
+    if args.seed_pos:
+        nxit_seed = umbra_crypto.parse_key(args.seed_pos)
     if nxit_seed is None:
         nxit_seed = os.urandom(32)
     master = nxit_seed
@@ -873,7 +862,6 @@ def main():
         
         struct.pack_into("<I", sd, stub_entry + STUB_MAGIC_SLOT,
                          fp["stub_magic"] ^ fp["stub_magic_key"])
-        struct.pack_into("<I", sd, stub_entry + STUB_ENTRY_SLOT, pe["entry"])
         struct.pack_into("<I", sd, stub_entry + STUB_TABLE_SLOT, table_rva)
         struct.pack_into("<I", sd, stub_entry + STUB_RES_SLOT, res_rva)
         struct.pack_into("<I", sd, stub_entry + STUB_CONFIG_SLOT, stub_config)
@@ -884,10 +872,21 @@ def main():
                              tls_info["index_rva"])
             struct.pack_into("<I", sd, stub_entry + STUB_TLS_ORIG_SLOT,
                              tls_info["first_callback_rva"])
-        # everything from 0x3F8 on is stored obfuscated; the stub decodes it
-        # into a stack copy at entry and the packer tools patch it through
-        # slot_codec as well.
+        # everything from 0x3F8 on is stored obfuscated and MACed; the stub
+        # decodes it into a stack copy at entry and the packer tools patch it
+        # through slot_codec as well.
         slot_codec.encode(sd, stub_entry)
+        # The NXIT/NXRS header keys are wrapped under a master derived from
+        # the slot key so no plaintext table key remains in the image.
+        master = umbra_crypto.master_key(slot_codec.slot_key(sd, stub_entry))
+        for rva, label in ((table_rva, b"NXIT-KEY"),
+                           (res_rva, b"NXRS-KEY")):
+            if not rva:
+                continue
+            off = rva_to_off(pe, rva, 44)
+            if off is not None:
+                d[off + 12:off + 44] = umbra_crypto.wrap_key(
+                    bytes(d[off + 12:off + 44]), master, label)
         new_sections.append(dict(name=names.stub, data=bytes(sd), stub=True,
                                  chars=SCN_RX))
 
@@ -942,10 +941,11 @@ def main():
         new_sections.append(dict(name=names.cfg, build=build_cfgrm,
                                  stub=False, chars=SCN_RW))
 
+    payloads = decoy_payloads(master, count)
     for i in range(count):
         key = umbra_crypto.prf32(master, b"UMBRA-DECOY-KEY" +
                                 struct.pack("<I", i)) or 1
-        payload = bytes(random.getrandbits(8) for _ in range(0x1000))
+        payload = payloads[i]
         name = names.decoy(i)
         
         
@@ -986,6 +986,10 @@ def main():
         if s["stub"]:
             struct.pack_into("<I", d, pe["opt"] + 16, va + stub_entry)
             stub_va = va
+            # The OEP is stored as a masked delta from the stub's own RVA
+            # plus an HMAC tag; the stub derives the real address at run time.
+            slot_codec.set_entry(sd, stub_entry, va + stub_entry, pe["entry"])
+            s["data"] = bytes(sd)
             cfg_state["stub_rva"] = va + stub_entry
             cfg_state["tls_rva"] = va + stub_tls_entry
             if use_tls and tls_info["first_callback_rva"]:

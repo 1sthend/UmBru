@@ -4,7 +4,7 @@ Umbra 보호 툴킷: Umbra 1단계 보호 파이프라인을 구동하는 릴리
 
 [한국어](README.md) | [English](README.en.md) | [日本語](README.ja.md) | [中文](README.zh.md)
 
-`umbra.exe`는 보호 옵션을 해석하고 `tools\pipeline.py`를 서브프로세스로 실행합니다. 파이프라인은 PE 도구와 `stub\`의 프리스탠딩 스텁을 조율합니다. `dropper.exe`는 페이로드 실행 파일을 내장해 `%TEMP%`에 떨어뜨리고 실행합니다.
+`umbra.exe`는 보호 옵션을 해석하고 `tools\pipeline.py`를 서브프로세스로 실행합니다. 파이프라인은 PE 도구와 `stub\`의 프리스탠딩 스텁을 조율합니다. `dropper.exe`는 페이로드 실행 파일을 내장해 메모리에 매핑한 뒤 자식 프로세스 이미지로 실행합니다.
 
 ## 구성
 
@@ -36,7 +36,7 @@ Release(`cl /O2 /DNDEBUG`)로 모든 것을 빌드합니다:
 - `build\umbra.exe` - CLI (`src\*.cpp` 중 `dropper.cpp` 제외)
 - `build\stub\x64\stub.bin` + `stub_meta.txt`
 - `build\stub\x86\stub.bin` + `stub_meta.txt`
-- `build\dropper.exe` - `tools\make_payload.py`가 만든 XOR 인코딩 C 배열
+- `build\dropper.exe` - `tools\make_payload.py`가 만든 ChaCha20 암호화 C 배열
   페이로드를 내장한 드로퍼 (페이로드: `build\umbra.exe` 또는 `--payload PATH`)
 
 옵션: `--clean`, `--payload PATH`, `--no-dropper`.
@@ -47,26 +47,35 @@ Release(`cl /O2 /DNDEBUG`)로 모든 것을 빌드합니다:
 umbra.exe input.exe output.exe [options]
 ```
 
+<!-- options:begin -->
 | 옵션 | 의미 |
 |---|---|
 | `--import-protect` | import 테이블 보호 (NXIT) |
-| `--resource-protect` / `--resource-tree` | 리소스 보호 / 전체 리소스 트리 보호 (NXRS) |
+| `--resource-protect` | 리소스 보호 (NXRS) |
+| `--resource-tree` | 전체 리소스 트리 보호 (NXRS, --resource-protect 포함) |
 | `--private-iat` | 슬롯별 키를 쓰는 사설 IAT 생성 |
 | `--lzma` | 디코이 섹션 페이로드 LZMA 압축 |
 | `--decoys N` | 디코이 섹션 수 (기본 8) |
 | `--seed HEX` | 마스터 키, 16진수 1..64자리 (기본 랜덤) |
 | `--stub PATH` | 스텁 블롭 (기본 `build\stub\<arch>\stub.bin`) |
-| `--stub-entry HEX` / `--stub-tls-entry HEX` | 스텁 / TLS 엔트리 오프셋 |
+| `--stub-entry HEX` | 스텁 엔트리 오프셋 |
+| `--stub-tls-entry HEX` | TLS 엔트리 오프셋 (--allow-tls 포함) |
+| `--stub-config HEX` | 스텁 설정 비트 (bit0 = 강제, bit1 = 지역 게이트, bit2 = NXIC 필수, bit3 = 가드 필수) |
 | `--cfg-policy POLICY` | 가드 CFG 정책: `remap`, `preserve`, `strict` |
 | `--allow-tls` | TLS 콜백 체이닝 허용 |
 | `--integrity` | NXIC 무결성 테이블 생성 |
 | `--korean-gate` | 한국 밖에서 실행 거부 (지역 게이트) |
 | `--log-only` | 동적 검사를 로그 전용으로 유지 (기본값: 강제) |
+| `--enterprise` | 엔터프라이즈 안전 프로필: 서명/VDI/EDR 배포용 로그 전용 동적 검사 (`--log-only` 포함) |
 | `--fake-sections N` | 가짜 섹션 N개 추가 |
-| `--guard` | 디코이 섹션에 `PAGE_GUARD` + VEH 설정 |
-| `--keep-crt` / `--scrub-delay` | CRT import 유지 / delay-load 서술자 정리 |
-| `--analyze` / `--verbose` / `--dry-run` | 입력 분석 / 단계별 출력 / 명령·JSON 요약 미리보기 |
+| `--guard` | 디코이·OEP·IAT 페이지에 `PAGE_GUARD` + VEH 설정 |
+| `--keep-crt` | CRT import 유지 |
+| `--scrub-delay` | delay-load 서술자 정리 |
+| `--analyze` | 입력 분석 |
+| `--verbose` | 단계별 출력 |
+| `--dry-run` | 명령·JSON 요약 미리보기 |
 | `--help` | 도움말 |
+<!-- options:end -->
 
 예:
 

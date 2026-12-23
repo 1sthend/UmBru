@@ -48,6 +48,7 @@ typedef struct {
 	ah_u32 prologue_diff;    
 	ah_u32 modules_checked; 
 	ah_u32 private_module;  
+	ah_u32 trusted_edr;     
 	ah_u32 notes;           
 	ah_u32 score;           
 #ifdef UMBRA_PROFILE
