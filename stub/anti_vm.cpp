@@ -2433,6 +2433,23 @@ static void zero_result(ANTI_VM_RESULT *r)
 		p[i] = 0;
 }
 
+ 
+static void gate_combo_signals(ANTI_VM_RESULT *r)
+{
+	u32 combo = 0;
+	if (r->family[ANTI_VM_FAM_HW_SIZE])
+		combo++;
+	if (r->family[ANTI_VM_FAM_SCREEN])
+		combo++;
+	if (r->family[ANTI_VM_FAM_INTERACTION])
+		combo++;
+	if (combo >= 2)
+		return;
+	r->family[ANTI_VM_FAM_HW_SIZE] = 0;
+	r->family[ANTI_VM_FAM_SCREEN] = 0;
+	r->family[ANTI_VM_FAM_INTERACTION] = 0;
+}
+
 static int default_whitelist(const ANTI_VM_RESULT *r, u32 hv_vendor,
                              int hv_guest_key, int firmware_vm)
 {
@@ -2501,6 +2518,9 @@ u32 anti_vm_score(ANTI_VM_RESULT *out)
 		r.family[ANTI_VM_FAM_INTERACTION] = 1;
 	if (small_screen(&api))
 		r.family[ANTI_VM_FAM_SCREEN] = 1;
+
+	 
+	gate_combo_signals(&r);
 
 	u32 total = 0;
 	u32 families = 0;

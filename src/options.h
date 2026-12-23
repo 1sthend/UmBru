@@ -11,7 +11,7 @@ struct Options {
     bool private_iat = false;
     bool lzma = false;
     int decoys = 8;
-    unsigned seed = 0;
+    std::string seed;
     bool have_seed = false;
     std::string stub;
     bool have_stub_entry = false;

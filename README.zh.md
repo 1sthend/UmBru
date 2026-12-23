@@ -54,7 +54,7 @@ umbra.exe input.exe output.exe [options]
 | `--private-iat` | 构建带逐槽密钥的私有 IAT |
 | `--lzma` | 对诱饵区段载荷做 LZMA 压缩 |
 | `--decoys N` | 诱饵区段数量（默认 8） |
-| `--seed HEX` | 32 位种子（默认随机） |
+| `--seed HEX` | 主密钥，1..64 位十六进制（默认随机） |
 | `--stub PATH` | 存根数据块（默认 `build\stub\<arch>\stub.bin`） |
 | `--stub-entry HEX` / `--stub-tls-entry HEX` | 存根 / TLS 入口偏移 |
 | `--cfg-policy POLICY` | 守卫 CFG 策略：`remap`、`preserve`、`strict` |
@@ -100,7 +100,7 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 
 ## 投放器
 
-`build\dropper.exe` 以内嵌 C 数组保存载荷，该数组用种子为 `0x12345678` 的 xorshift32 密钥流做 XOR 加密（`tools\make_payload.py` 生成 `payload.h`，`src\dropper.cpp` 解码）。它把载荷写到 `%TEMP%`，运行并等待，然后返回载荷的退出码。
+`build\dropper.exe` 以内嵌 C 数组保存载荷，该数组在每次构建时用新的 256 位 ChaCha20 密钥和随机数加密（`tools\make_payload.py` 生成 `payload.h`，`src\dropper.cpp` 负责解密）。它不再把载荷写到 `%TEMP%`，而是映射到内存，作为挂起子进程的映像运行，并返回载荷的退出码。
 
 ## 基准测试
 

@@ -1,139 +1,75 @@
+"""NXIC integrity table tool.
 
-
-
+The table is keyed: NXIC_HEADER carries a 256-bit key and every region
+record carries a full HMAC-SHA256 tag.  Keep in sync with
+stub/integrity.cpp and stub/umbra_crypto.h.
+"""
 import argparse
 import struct
 import sys
-import zlib
+
+import umbra_crypto
 
 M32 = 0xFFFFFFFF
-P1 = 0x9E3779B1
-P2 = 0x85EBCA77
-P3 = 0xC2B2AE3D
-P4 = 0x27D4EB2F
-P5 = 0x165667B1
 
-NXIC_TAG = 0x4E584943
-NXIC_VERSION = 1
-NXIC_HEADER_SIZE = 16
-NXIC_RECORD_SIZE = 12
+NXIC_TAG = b"NXIC"
+NXIC_VERSION = 2
+NXIC_HEADER_SIZE = 44
+NXIC_RECORD_SIZE = 40
+NXIC_KEY_SIZE = 32
+NXIC_TAG_SIZE = 32
 
 
+# ------------------------------------------------------------- algorithms
+
+def hash_region(data, key):
+    return umbra_crypto.hmac_sha256(key, bytes(data))
 
 
+def nxic_magic(key):
+    return umbra_crypto.hmac_sha256(key, NXIC_TAG)[:4]
 
 
-def _rotl32(x, r):
-    return ((x << r) | (x >> (32 - r))) & M32
-
-
-def _xxh_round(acc, value):
-    acc = (acc + value * P2) & M32
-    acc = _rotl32(acc, 13)
-    return (acc * P1) & M32
-
-
-def _u32le(data, off):
-    return int.from_bytes(data[off:off + 4], "little")
-
-
-def hash_region(data, seed=0):
-    
-    b = bytes(data)
-    n = len(b)
-    i = 0
-    if n >= 16:
-        limit = n - 16
-        v1 = (seed + P1 + P2) & M32
-        v2 = (seed + P2) & M32
-        v3 = seed & M32
-        v4 = (seed - P1) & M32
-        while i <= limit:
-            v1 = _xxh_round(v1, _u32le(b, i))
-            v2 = _xxh_round(v2, _u32le(b, i + 4))
-            v3 = _xxh_round(v3, _u32le(b, i + 8))
-            v4 = _xxh_round(v4, _u32le(b, i + 12))
-            i += 16
-        h = (_rotl32(v1, 1) + _rotl32(v2, 7) + _rotl32(v3, 12) +
-             _rotl32(v4, 18)) & M32
-    else:
-        h = (seed + P5) & M32
-
-    h = (h + n) & M32
-    while i + 4 <= n:
-        h = (h + _u32le(b, i) * P3) & M32
-        h = (_rotl32(h, 17) * P4) & M32
-        i += 4
-    while i < n:
-        h = (h + b[i] * P5) & M32
-        h = (_rotl32(h, 11) * P1) & M32
-        i += 1
-
-    h ^= h >> 15
-    h = (h * P2) & M32
-    h ^= h >> 13
-    h = (h * P3) & M32
-    h ^= h >> 16
-    return h
-
-
-def crc32(data, seed=0):
-    
-    c = (seed ^ M32) & M32
-    for byte in bytes(data):
-        c ^= byte
-        for _ in range(8):
-            c = (c >> 1) ^ (0xEDB88320 & (M32 if c & 1 else 0))
-    return c ^ M32
-
-
-
-
-
-
-def nxic_magic(seed):
-    
-    x = (seed ^ ((NXIC_TAG * 0x9E3779B1) & M32)) & M32
-    x ^= x >> 16
-    x = (x * 0x85EBCA6B) & M32
-    x ^= x >> 13
-    x = (x * 0xC2B2AE35) & M32
-    x ^= x >> 16
-    return struct.pack("<I", x)
-
-
-def build_table(seed, regions):
-    
+def build_table(key, regions):
+    key = bytes(key)
+    if len(key) != NXIC_KEY_SIZE:
+        raise ValueError("NXIC key must be 32 bytes")
     regions = list(regions)
     out = bytearray()
-    out += nxic_magic(seed)
-    out += struct.pack("<HHII", NXIC_VERSION, 0, len(regions), seed & M32)
+    out += nxic_magic(key)
+    out += struct.pack("<HHI", NXIC_VERSION, 0, len(regions))
+    out += key
     for rva, size, expected in regions:
-        out += struct.pack("<III", rva & M32, size & M32, expected & M32)
+        if len(expected) != NXIC_TAG_SIZE:
+            raise ValueError("NXIC tag must be 32 bytes")
+        out += struct.pack("<II", rva & M32, size & M32)
+        out += bytes(expected)
     return bytes(out)
 
 
 def parse_table(blob):
-    
     blob = bytes(blob)
     if len(blob) < NXIC_HEADER_SIZE:
         raise ValueError("bad NXIC size")
-    version, reserved, count, seed = struct.unpack_from("<HHII", blob, 4)
-    if blob[:4] != nxic_magic(seed):
+    version, reserved, count = struct.unpack_from("<HHI", blob, 4)
+    key = blob[12:44]
+    if blob[:4] != nxic_magic(key):
         raise ValueError("bad NXIC magic")
     if version != NXIC_VERSION or reserved != 0:
         raise ValueError("unsupported NXIC version/reserved")
     if len(blob) < NXIC_HEADER_SIZE + count * NXIC_RECORD_SIZE:
         raise ValueError("NXIC truncated: count exceeds buffer")
-    regions = [struct.unpack_from("<III", blob, NXIC_HEADER_SIZE + i * NXIC_RECORD_SIZE)
-               for i in range(count)]
-    return seed, regions
+    regions = []
+    for i in range(count):
+        off = NXIC_HEADER_SIZE + i * NXIC_RECORD_SIZE
+        rva, size = struct.unpack_from("<II", blob, off)
+        regions.append((rva, size, blob[off + 8:off + 40]))
+    return key, regions
 
 
 def verify_table(blob, image):
-    
     try:
-        seed, regions = parse_table(blob)
+        key, regions = parse_table(blob)
     except ValueError:
         return -1
     image = bytes(image)
@@ -142,24 +78,24 @@ def verify_table(blob, image):
         if rva >= len(image) or size > len(image) - rva:
             bad += 1
             continue
-        if hash_region(image[rva:rva + size], seed) != expected:
+        if hash_region(image[rva:rva + size], key) != expected:
             bad += 1
     return bad
 
 
+# ------------------------------------------------------- C++ crosscheck
 
-
+MASK32 = 0xFFFFFFFF
 
 
 def _next(state):
-    state ^= (state << 13) & M32
+    state ^= (state << 13) & MASK32
     state ^= state >> 17
-    state ^= (state << 5) & M32
-    return state & M32
+    state ^= (state << 5) & MASK32
+    return state & MASK32
 
 
-def crosscheck(path):
-    
+def crosscheck_vectors():
     state = 0x12345678
     expected = []
     for i in range(100):
@@ -169,56 +105,69 @@ def crosscheck(path):
         for j in range(length):
             state = _next(state)
             buf[j] = (state >> 24) & 0xFF
-        state = _next(state)
-        seed = state
-        expected.append((i, length, seed, hash_region(buf, seed), crc32(buf, seed)))
+        key = bytearray()
+        for _ in range(8):
+            state = _next(state)
+            key += struct.pack("<I", state)
+        expected.append((i, length, bytes(key), hash_region(buf, bytes(key))))
+    return expected
 
+
+def crosscheck(path):
+    expected = crosscheck_vectors()
     lines = [ln.split() for ln in open(path, "r", encoding="ascii") if ln.strip()]
     if len(lines) != len(expected):
         print("crosscheck FAIL: %d lines, expected %d" % (len(lines), len(expected)))
         return 1
     bad = 0
     for fields, exp in zip(lines, expected):
-        got = (int(fields[0]), int(fields[1]), int(fields[2], 16),
-               int(fields[3], 16), int(fields[4], 16))
+        got = (int(fields[0]), int(fields[1]), bytes.fromhex(fields[2]),
+               bytes.fromhex(fields[3]))
         if got != exp:
             bad += 1
             print("crosscheck mismatch at %d: cpp=%r py=%r" % (exp[0], got, exp))
-    print("crosscheck: %d/100 buffers match" % (100 - bad))
+    print("crosscheck: %d/%d buffers match" % (100 - bad, 100))
     return 0 if bad == 0 else 1
 
 
-
-
-
+# ----------------------------------------------------------------- tests
 
 def selftest():
     ok = True
 
     def check(name, cond):
         nonlocal ok
-        print("%-24s %s" % (name, "PASS" if cond else "FAIL"))
+        print("%-28s %s" % (name, "PASS" if cond else "FAIL"))
         ok = ok and cond
 
-    check("crc32('123456789')", crc32(b"123456789") == 0xCBF43926)
-    check("crc32 == zlib", crc32(b"hello NXIC", 0x1234) ==
-          zlib.crc32(b"hello NXIC", 0x1234))
-    check("xxh32 empty seed0", hash_region(b"", 0) == 0x02CC5D05)
+    key = umbra_crypto.parse_key("1234ABCD")
+    check("hmac-sha256 rfc4231 tc2",
+          umbra_crypto.hmac_sha256(
+              b"Jefe", b"what do ya want for nothing?").hex() ==
+          "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    check("chacha20 rfc8439 block",
+          umbra_crypto.chacha20_block(
+              bytes(range(32)), 1,
+              bytes.fromhex("000000090000004a00000000"))[:16].hex() ==
+          "10f1e7e4d13b5915500fdd1fa32071c4")
 
-    
-    image = bytearray(range(256)) * 4
-    seed = 0x9E3779B1
-    regions = [(0, 64, hash_region(image[0:64], seed)),
-               (100, 200, hash_region(image[100:300], seed))]
-    blob = build_table(seed, regions)
+    image = bytes(range(256)) * 4
+    regions = [(0, 64, hash_region(image[0:64], key)),
+               (100, 200, hash_region(image[100:300], key))]
+    blob = build_table(key, regions)
     check("table size", len(blob) == NXIC_HEADER_SIZE + 2 * NXIC_RECORD_SIZE)
-    check("table parse", parse_table(blob) == (seed, regions))
+    check("table parse", parse_table(blob) == (key, regions))
     check("verify clean", verify_table(blob, image) == 0)
-    image[101] ^= 0xFF
-    check("verify patched", verify_table(blob, image) == 1)
+    tampered = bytearray(image)
+    tampered[101] ^= 0xFF
+    check("verify patched", verify_table(blob, tampered) == 1)
     check("verify bad magic", verify_table(b"XXXX" + blob[4:], image) == -1)
+    check("verify wrong key",
+          verify_table(blob[:12] + bytes(32) + blob[44:], image) == -1)
     return 0 if ok else 1
 
+
+# ------------------------------------------------------------------- cli
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="NXIC integrity table tool")
@@ -226,20 +175,21 @@ def main(argv=None):
 
     p = sub.add_parser("hash", help="hash a file")
     p.add_argument("file")
-    p.add_argument("--seed", type=lambda s: int(s, 0), default=0)
+    p.add_argument("--seed", default="0", help="hex key")
 
     p = sub.add_parser("build", help="emit an NXIC table")
     p.add_argument("out")
-    p.add_argument("--seed", type=lambda s: int(s, 0), default=0)
+    p.add_argument("--seed", default="0", help="hex key")
     p.add_argument("--region", action="append", default=[],
-                   metavar="RVA:SIZE[:HASH]", help="hash defaults to --image slice")
-    p.add_argument("--image", help="image file used to fill omitted hashes")
+                   metavar="RVA:SIZE[:TAG]", help="tag defaults to --image slice")
+    p.add_argument("--image", help="image file used to fill omitted tags")
 
     p = sub.add_parser("verify", help="verify an NXIC table against an image")
     p.add_argument("table")
     p.add_argument("image")
 
-    p = sub.add_parser("crosscheck", help="compare with integrity_test hash dump")
+    p = sub.add_parser("crosscheck",
+                       help="compare with tests/crypto_vectors.exe output")
     p.add_argument("hashes")
 
     sub.add_parser("selftest", help="run algorithm/table self-checks")
@@ -247,11 +197,13 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cmd == "hash":
+        key = umbra_crypto.parse_key(args.seed)
         data = open(args.file, "rb").read()
-        print("%08X" % hash_region(data, args.seed))
+        print(hash_region(data, key).hex())
         return 0
 
     if args.cmd == "build":
+        key = umbra_crypto.parse_key(args.seed)
         image = open(args.image, "rb").read() if args.image else None
         regions = []
         for spec in args.region:
@@ -260,13 +212,13 @@ def main(argv=None):
                 ap.error("bad --region %r" % spec)
             rva, size = int(parts[0], 0), int(parts[1], 0)
             if len(parts) == 3:
-                expected = int(parts[2], 0)
+                expected = bytes.fromhex(parts[2])
             elif image is not None:
-                expected = hash_region(image[rva:rva + size], args.seed)
+                expected = hash_region(image[rva:rva + size], key)
             else:
-                ap.error("--region %r needs a hash or --image" % spec)
+                ap.error("--region %r needs a tag or --image" % spec)
             regions.append((rva, size, expected))
-        blob = build_table(args.seed, regions)
+        blob = build_table(key, regions)
         with open(args.out, "wb") as f:
             f.write(blob)
         print("wrote %s (%d bytes, %d regions)" % (args.out, len(blob), len(regions)))
@@ -279,8 +231,7 @@ def main(argv=None):
         if bad < 0:
             print("verify: invalid NXIC table")
             return 2
-        print("verify: %d/%d regions mismatch" %
-              (bad, len(parse_table(blob)[1])))
+        print("verify: %d/%d regions mismatch" % (bad, len(parse_table(blob)[1])))
         return 0 if bad == 0 else 1
 
     if args.cmd == "crosscheck":

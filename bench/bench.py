@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Umbra protection benchmark on real Sysinternals CLI binaries.
+"""Umbra protection benchmark on real Windows binaries.
+
+Targets: Sysinternals CLI tools (strings64, handle64, procdump64), a .NET
+hello-world (compiled with the in-box csc) and a minimal Win32 GUI window
+(timed until its first window appears, then terminated).
 
 For every target:
   * baseline runtime - 5 runs of the original binary, wall time in ms;
@@ -9,7 +13,8 @@ For every target:
   * deltas and a composite protection score:
         score = option_count + size_ratio + runtime_delta_ratio
 
-Writes docs/bench/results.csv.  Targets are downloaded separately:
+Writes docs/bench/results.csv.  Sysinternals targets are downloaded
+separately:
 
   https://download.sysinternals.com/files/Strings.zip   -> bench/Strings
   https://download.sysinternals.com/files/Handle.zip    -> bench/Handle
@@ -19,32 +24,153 @@ Run from the repository root: python bench\\bench.py
 """
 
 import csv
+import ctypes
+import glob
 import os
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH = os.path.join(ROOT, "bench")
 OUT = os.path.join(BENCH, "out")
 DOCS = os.path.join(ROOT, "docs", "bench")
 UMBRA = os.path.join(ROOT, "build", "umbra.exe")
+DOTNET_DIR = os.path.join(BENCH, "DotNet")
 
 RUNS = 5
 SEED = "1234ABCD"
+GUI_TIMEOUT = 15.0
 
-# (name, path, args): a short, bounded invocation per tool.  handle64 with no
-# arguments scans every handle on the system (tens of seconds), and piping it
-# into `head` only looked fast because the pipe was closed early.
+
+def build_dotnet_target():
+    """Compile the .NET hello target with the in-box C# compiler."""
+    os.makedirs(DOTNET_DIR, exist_ok=True)
+    exe = os.path.join(DOTNET_DIR, "hello_net.exe")
+    if os.path.exists(exe):
+        return exe
+    source = os.path.join(BENCH, "targets", "hello_net.cs")
+    compilers = glob.glob(os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"))
+    compilers += glob.glob(os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"))
+    if not compilers:
+        raise SystemExit("csc.exe not found - cannot build the .NET target")
+    subprocess.run([compilers[0], "/nologo", "/out:" + exe, source],
+                   check=True, capture_output=True)
+    return exe
+
+
+def build_gui_target():
+    """Compile the minimal Win32 GUI fixture used as the GUI target."""
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    import build
+
+    env = build.vc_env("x64")
+    out_dir = os.path.join(ROOT, "build", "bench")
+    os.makedirs(out_dir, exist_ok=True)
+    exe = os.path.join(out_dir, "gui_probe.exe")
+    if os.path.exists(exe):
+        return exe
+    cl = shutil.which("cl", path=env.get("PATH"))
+    subprocess.run([cl, "/O2", "/nologo", "/Fe:" + exe,
+                    os.path.join(ROOT, "tests", "fixtures", "gui.c"),
+                    "/link", "/SUBSYSTEM:WINDOWS", "user32.lib"],
+                   env=env, cwd=out_dir, check=True, capture_output=True)
+    return exe
+
+
+# name, kind, path, args.  "cli" targets are timed until they exit; "gui"
+# targets are timed until their first visible top-level window appears and
+# are then terminated (a GUI app does not exit on its own).
 TARGETS = [
-    ("strings64", os.path.join(BENCH, "Strings", "strings64.exe"),
-     ["-accepteula", "-n", "6", os.path.join(ROOT, "tools", "pipeline.py")]),
-    ("handle64", os.path.join(BENCH, "Handle", "handle64.exe"),
-     ["-accepteula", "-?"]),
-    ("procdump64", os.path.join(BENCH, "Procdump", "procdump64.exe"),
-     ["-accepteula"]),
+    dict(name="strings64", kind="cli",
+         path=os.path.join(BENCH, "Strings", "strings64.exe"),
+         args=["-accepteula", "-n", "6",
+               os.path.join(ROOT, "tools", "pipeline.py")]),
+    dict(name="handle64", kind="cli",
+         path=os.path.join(BENCH, "Handle", "handle64.exe"),
+         args=["-accepteula", "-?"]),
+    dict(name="procdump64", kind="cli",
+         path=os.path.join(BENCH, "Procdump", "procdump64.exe"),
+         args=["-accepteula"]),
+    # .NET images cannot use import/resource protection, so this target uses
+    # the same profile names with the PE rewriting options left out.
+    dict(name="hello_net", kind="cli", path=None, args=[],
+         prepare=build_dotnet_target, profiles=[
+             ("light", ["--decoys", "2"]),
+             ("medium", ["--decoys", "4"]),
+             ("max", ["--integrity", "--guard", "--lzma",
+                      "--fake-sections", "2", "--decoys", "8"]),
+         ]),
+    # Win11 Notepad is a packaged app: starting notepad.exe forwards the file
+    # to the already running instance (a new tab, no new window), so the GUI
+    # target is a minimal Win32 window fixture instead.
+    dict(name="gui_probe", kind="gui", path=None, args=[],
+         prepare=build_gui_target),
 ]
+
+
+_next = None
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                 wintypes.LPARAM)
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                             ctypes.POINTER(wintypes.DWORD)]
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+
+
+def visible_windows():
+    found = []
+
+    def callback(hwnd, _):
+        pid = wintypes.DWORD()
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _user32.IsWindowVisible(hwnd):
+            found.append((hwnd, pid.value))
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(callback), 0)
+    return found
+
+
+def run_gui_runs(path, args):
+    """Time launch -> first new visible top-level window, then terminate."""
+    times, codes = [], []
+    for _ in range(RUNS):
+        before = {hwnd for hwnd, _ in visible_windows()}
+        start = time.perf_counter()
+        proc = subprocess.Popen([path] + args, stdin=subprocess.DEVNULL)
+        hit = None
+        deadline = start + GUI_TIMEOUT
+        while time.perf_counter() < deadline:
+            new = [(hwnd, pid) for hwnd, pid in visible_windows()
+                   if hwnd not in before]
+            if new:
+                hit = new[0]
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.005)
+        times.append((time.perf_counter() - start) * 1000.0)
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        if hit and hit[1] != proc.pid:
+            # a GUI helper window owned by a child: close it too
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True)
+        codes.append("gui" if hit else "gui-timeout")
+    return statistics.median(times), codes
 
 PROFILES = [
     ("light", ["--decoys", "2"]),
@@ -84,17 +210,25 @@ def main():
     os.makedirs(DOCS, exist_ok=True)
 
     rows = []
-    for name, target, args in TARGETS:
-        if not os.path.exists(target):
-            raise SystemExit("target missing: %s (unzip the Sysinternals archive)" % target)
+    for spec in TARGETS:
+        name = spec["name"]
+        target = spec["path"]
+        if spec.get("prepare"):
+            target = spec["prepare"]()
+        if not target or not os.path.exists(target):
+            raise SystemExit("target missing: %s (unzip the Sysinternals archive)"
+                             % target)
+        args = spec["args"]
+        profiles = spec.get("profiles", PROFILES)
+        runner = run_gui_runs if spec["kind"] == "gui" else run_runs
         in_size = os.path.getsize(target)
-        base_ms, base_codes = run_runs(target, args)
+        base_ms, base_codes = runner(target, args)
         print("%-12s baseline %.1f ms  (%d bytes)" % (name, base_ms, in_size))
-        for profile, options in PROFILES:
+        for profile, options in profiles:
             output = os.path.join(OUT, "%s.%s.exe" % (name, profile))
             protect_ms = protect(target, output, options)
             out_size = os.path.getsize(output)
-            prot_ms, prot_codes = run_runs(output, args)
+            prot_ms, prot_codes = runner(output, args)
             size_ratio = out_size / float(in_size)
             delta_ms = prot_ms - base_ms
             delta_ratio = delta_ms / base_ms

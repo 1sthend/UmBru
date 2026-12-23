@@ -7,6 +7,8 @@ import struct
 import subprocess
 import sys
 
+import umbra_crypto
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 BUILD = os.path.join(ROOT, "build")
@@ -19,8 +21,8 @@ def log(message=""):
     print(message, flush=True)
 
 
-def hex32(value):
-    return "0x%08X" % (value & 0xFFFFFFFF)
+def hex_key(key):
+    return "0x" + umbra_crypto.key_hex(key)
 
 
 def parse_int(text, base=16):
@@ -111,7 +113,7 @@ def stage(name, argv, note=""):
     return {"name": name, "argv": argv, "note": note}
 
 
-def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
+def build_stages(args, arch, stub, stub_entry, stub_symbols, key):
     stages = []
     if args.analyze:
         if module_available("pefile") and module_available("capstone"):
@@ -126,7 +128,7 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
             "machine region profile"))
 
     current = args.input
-    work = os.path.join(BUILD, "pipeline", "%08x" % seed)
+    work = os.path.join(BUILD, "pipeline", umbra_crypto.key_hex(key)[:8])
     os.makedirs(work, exist_ok=True)
     stem = os.path.splitext(os.path.basename(args.input))[0]
 
@@ -136,7 +138,7 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
     if args.private_iat:
         out = next_path("piat")
         argv = [PYTHON, tool("private_iat.py"), current, out,
-                "--seed", hex32(seed),
+                "--seed", hex_key(key),
                 "--table-json", os.path.join(work, "private_iat.json")]
         obj = os.path.join(BUILD, "private_iat_stub.obj")
         if os.path.exists(obj):
@@ -148,10 +150,13 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
     packed = args.output if not post_needed else next_path("packed")
 
     argv = [PYTHON, tool("inflate_sections.py"), current, packed,
-            str(args.decoys), hex32(seed),
+            str(args.decoys), hex_key(key),
             "--stub", stub,
             "--stub-entry", hex(stub_entry) if stub_entry is not None else "0x0",
             "--cfg-policy", args.cfg_policy]
+    fp_path = os.path.join(os.path.dirname(stub), "fp.json")
+    if os.path.exists(fp_path):
+        argv += ["--fp", fp_path]
     if args.import_protect:
         argv.append("--import-protect")
     if args.resource_protect:
@@ -178,7 +183,12 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
         argv = [PYTHON, tool("umbra_post.py"), current, args.output,
                 "--stub-entry",
                 hex(stub_entry) if stub_entry is not None else "0x0",
-                "--seed", hex32(seed)]
+                "--seed", hex_key(key)]
+        if os.path.exists(fp_path):
+            argv += ["--fp", fp_path]
+        if "bss_off" in stub_symbols and "bss_size" in stub_symbols:
+            argv += ["--stub-bss", "0x%X:0x%X" % (stub_symbols["bss_off"],
+                                                 stub_symbols["bss_size"])]
         if args.lzma:
             argv.append("--lzma")
         if args.integrity:
@@ -191,12 +201,12 @@ def build_stages(args, arch, stub, stub_entry, stub_symbols, seed):
     return stages
 
 
-def summary(args, arch, stub, stub_entry, seed, stages):
+def summary(args, arch, stub, stub_entry, key, stages):
     return {
         "input": os.path.abspath(args.input),
         "output": os.path.abspath(args.output),
         "arch": arch,
-        "seed": hex32(seed),
+        "seed": hex_key(key),
         "stub": stub,
         "stub_entry": hex(stub_entry) if stub_entry is not None else None,
         "options": {
@@ -258,13 +268,14 @@ def main(argv):
     if arch is None:
         log("error: unsupported machine 0x%04X" % machine)
         return 1
-    seed = parse_int(args.seed) if args.seed else int.from_bytes(os.urandom(4), "little")
+    seed = (umbra_crypto.parse_key(args.seed) if args.seed
+            else os.urandom(32))
     stub, stub_entry, stub_symbols = resolve_stub(args, arch)
     stages = build_stages(args, arch, stub, stub_entry, stub_symbols, seed)
     data = summary(args, arch, stub, stub_entry, seed, stages)
 
     if args.dry_run:
-        log("Umbra pipeline dry run (%s, seed %s)" % (arch, hex32(seed)))
+        log("Umbra pipeline dry run (%s, seed %s)" % (arch, hex_key(seed)))
         for index, item in enumerate(stages, 1):
             log("[%d/%d] %s" % (index, len(stages), item["name"]))
             log("      " + subprocess.list2cmdline(item["argv"]))
@@ -286,7 +297,7 @@ def main(argv):
         return 1
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
-    log("Umbra pipeline (%s, seed %s)" % (arch, hex32(seed)))
+    log("Umbra pipeline (%s, seed %s)" % (arch, hex_key(seed)))
     code = run_stages(stages, args.verbose)
     if code != 0:
         return code

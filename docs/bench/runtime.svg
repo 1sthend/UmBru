@@ -5,42 +5,60 @@
 <line x1="70" y1="320.0" x2="740" y2="320.0" stroke="#e3e3e3"/>
 <text x="64" y="324.0" font-size="11" fill="#555" text-anchor="end">0</text>
 <line x1="70" y1="266.0" x2="740" y2="266.0" stroke="#e3e3e3"/>
-<text x="64" y="270.0" font-size="11" fill="#555" text-anchor="end">200</text>
+<text x="64" y="270.0" font-size="11" fill="#555" text-anchor="end">1000</text>
 <line x1="70" y1="212.0" x2="740" y2="212.0" stroke="#e3e3e3"/>
-<text x="64" y="216.0" font-size="11" fill="#555" text-anchor="end">400</text>
+<text x="64" y="216.0" font-size="11" fill="#555" text-anchor="end">2000</text>
 <line x1="70" y1="158.0" x2="740" y2="158.0" stroke="#e3e3e3"/>
-<text x="64" y="162.0" font-size="11" fill="#555" text-anchor="end">600</text>
+<text x="64" y="162.0" font-size="11" fill="#555" text-anchor="end">3000</text>
 <line x1="70" y1="104.0" x2="740" y2="104.0" stroke="#e3e3e3"/>
-<text x="64" y="108.0" font-size="11" fill="#555" text-anchor="end">800</text>
+<text x="64" y="108.0" font-size="11" fill="#555" text-anchor="end">4000</text>
 <line x1="70" y1="50.0" x2="740" y2="50.0" stroke="#e3e3e3"/>
-<text x="64" y="54.0" font-size="11" fill="#555" text-anchor="end">1000</text>
-<rect x="92.3" y="303.1" width="38.4" height="16.9" fill="#8a8f98"><title>strings64: 62</title></rect>
-<text x="111.5" y="299.1" font-size="9" fill="#333" text-anchor="middle">62</text>
-<rect x="137.0" y="206.3" width="38.4" height="113.7" fill="#4f9dde"><title>strings64: 421</title></rect>
-<text x="156.2" y="202.3" font-size="9" fill="#333" text-anchor="middle">421</text>
-<rect x="181.7" y="171.1" width="38.4" height="148.9" fill="#e0a23c"><title>strings64: 551</title></rect>
-<text x="200.9" y="167.1" font-size="9" fill="#333" text-anchor="middle">551</text>
-<rect x="226.3" y="167.9" width="38.4" height="152.1" fill="#c65b5b"><title>strings64: 563</title></rect>
-<text x="245.5" y="163.9" font-size="9" fill="#333" text-anchor="middle">563</text>
-<text x="181.7" y="340" font-size="12" fill="#222" text-anchor="middle">strings64</text>
-<rect x="315.7" y="309.6" width="38.4" height="10.4" fill="#8a8f98"><title>handle64: 39</title></rect>
-<text x="334.9" y="305.6" font-size="9" fill="#333" text-anchor="middle">39</text>
-<rect x="360.3" y="199.8" width="38.4" height="120.2" fill="#4f9dde"><title>handle64: 445</title></rect>
-<text x="379.5" y="195.8" font-size="9" fill="#333" text-anchor="middle">445</text>
-<rect x="405.0" y="228.2" width="38.4" height="91.8" fill="#e0a23c"><title>handle64: 340</title></rect>
-<text x="424.2" y="224.2" font-size="9" fill="#333" text-anchor="middle">340</text>
-<rect x="449.7" y="183.1" width="38.4" height="136.9" fill="#c65b5b"><title>handle64: 507</title></rect>
-<text x="468.9" y="179.1" font-size="9" fill="#333" text-anchor="middle">507</text>
-<text x="405.0" y="340" font-size="12" fill="#222" text-anchor="middle">handle64</text>
-<rect x="539.0" y="307.9" width="38.4" height="12.1" fill="#8a8f98"><title>procdump64: 45</title></rect>
-<text x="558.2" y="303.9" font-size="9" fill="#333" text-anchor="middle">45</text>
-<rect x="583.7" y="203.8" width="38.4" height="116.2" fill="#4f9dde"><title>procdump64: 430</title></rect>
-<text x="602.9" y="199.8" font-size="9" fill="#333" text-anchor="middle">430</text>
-<rect x="628.3" y="223.4" width="38.4" height="96.6" fill="#e0a23c"><title>procdump64: 358</title></rect>
-<text x="647.5" y="219.4" font-size="9" fill="#333" text-anchor="middle">358</text>
-<rect x="673.0" y="220.1" width="38.4" height="99.9" fill="#c65b5b"><title>procdump64: 370</title></rect>
-<text x="692.2" y="216.1" font-size="9" fill="#333" text-anchor="middle">370</text>
-<text x="628.3" y="340" font-size="12" fill="#222" text-anchor="middle">procdump64</text>
+<text x="64" y="54.0" font-size="11" fill="#555" text-anchor="end">5000</text>
+<rect x="83.4" y="317.5" width="23.0" height="2.5" fill="#8a8f98"><title>strings64: 46</title></rect>
+<text x="94.9" y="313.5" font-size="9" fill="#333" text-anchor="middle">46</text>
+<rect x="110.2" y="296.8" width="23.0" height="23.2" fill="#4f9dde"><title>strings64: 429</title></rect>
+<text x="121.7" y="292.8" font-size="9" fill="#333" text-anchor="middle">429</text>
+<rect x="137.0" y="302.3" width="23.0" height="17.7" fill="#e0a23c"><title>strings64: 327</title></rect>
+<text x="148.5" y="298.3" font-size="9" fill="#333" text-anchor="middle">327</text>
+<rect x="163.8" y="304.1" width="23.0" height="15.9" fill="#c65b5b"><title>strings64: 295</title></rect>
+<text x="175.3" y="300.1" font-size="9" fill="#333" text-anchor="middle">295</text>
+<text x="137.0" y="340" font-size="12" fill="#222" text-anchor="middle">strings64</text>
+<rect x="217.4" y="318.7" width="23.0" height="1.3" fill="#8a8f98"><title>handle64: 24</title></rect>
+<text x="228.9" y="314.7" font-size="9" fill="#333" text-anchor="middle">24</text>
+<rect x="244.2" y="302.4" width="23.0" height="17.6" fill="#4f9dde"><title>handle64: 327</title></rect>
+<text x="255.7" y="298.4" font-size="9" fill="#333" text-anchor="middle">327</text>
+<rect x="271.0" y="306.1" width="23.0" height="13.9" fill="#e0a23c"><title>handle64: 258</title></rect>
+<text x="282.5" y="302.1" font-size="9" fill="#333" text-anchor="middle">258</text>
+<rect x="297.8" y="300.2" width="23.0" height="19.8" fill="#c65b5b"><title>handle64: 366</title></rect>
+<text x="309.3" y="296.2" font-size="9" fill="#333" text-anchor="middle">366</text>
+<text x="271.0" y="340" font-size="12" fill="#222" text-anchor="middle">handle64</text>
+<rect x="351.4" y="317.9" width="23.0" height="2.1" fill="#8a8f98"><title>procdump64: 39</title></rect>
+<text x="362.9" y="313.9" font-size="9" fill="#333" text-anchor="middle">39</text>
+<rect x="378.2" y="74.6" width="23.0" height="245.4" fill="#4f9dde"><title>procdump64: 4544</title></rect>
+<text x="389.7" y="70.6" font-size="9" fill="#333" text-anchor="middle">4544</text>
+<rect x="405.0" y="70.2" width="23.0" height="249.8" fill="#e0a23c"><title>procdump64: 4626</title></rect>
+<text x="416.5" y="66.2" font-size="9" fill="#333" text-anchor="middle">4626</text>
+<rect x="431.8" y="79.3" width="23.0" height="240.7" fill="#c65b5b"><title>procdump64: 4457</title></rect>
+<text x="443.3" y="75.3" font-size="9" fill="#333" text-anchor="middle">4457</text>
+<text x="405.0" y="340" font-size="12" fill="#222" text-anchor="middle">procdump64</text>
+<rect x="485.4" y="316.2" width="23.0" height="3.8" fill="#8a8f98"><title>hello_net: 70</title></rect>
+<text x="496.9" y="312.2" font-size="9" fill="#333" text-anchor="middle">70</text>
+<rect x="512.2" y="315.9" width="23.0" height="4.1" fill="#4f9dde"><title>hello_net: 76</title></rect>
+<text x="523.7" y="311.9" font-size="9" fill="#333" text-anchor="middle">76</text>
+<rect x="539.0" y="314.9" width="23.0" height="5.1" fill="#e0a23c"><title>hello_net: 94</title></rect>
+<text x="550.5" y="310.9" font-size="9" fill="#333" text-anchor="middle">94</text>
+<rect x="565.8" y="316.6" width="23.0" height="3.4" fill="#c65b5b"><title>hello_net: 64</title></rect>
+<text x="577.3" y="312.6" font-size="9" fill="#333" text-anchor="middle">64</text>
+<text x="539.0" y="340" font-size="12" fill="#222" text-anchor="middle">hello_net</text>
+<rect x="619.4" y="318.7" width="23.0" height="1.3" fill="#8a8f98"><title>gui_probe: 24</title></rect>
+<text x="630.9" y="314.7" font-size="9" fill="#333" text-anchor="middle">24</text>
+<rect x="646.2" y="305.9" width="23.0" height="14.1" fill="#4f9dde"><title>gui_probe: 260</title></rect>
+<text x="657.7" y="301.9" font-size="9" fill="#333" text-anchor="middle">260</text>
+<rect x="673.0" y="305.5" width="23.0" height="14.5" fill="#e0a23c"><title>gui_probe: 268</title></rect>
+<text x="684.5" y="301.5" font-size="9" fill="#333" text-anchor="middle">268</text>
+<rect x="699.8" y="304.2" width="23.0" height="15.8" fill="#c65b5b"><title>gui_probe: 292</title></rect>
+<text x="711.3" y="300.2" font-size="9" fill="#333" text-anchor="middle">292</text>
+<text x="673.0" y="340" font-size="12" fill="#222" text-anchor="middle">gui_probe</text>
 <line x1="70" y1="320" x2="740" y2="320" stroke="#999"/>
 <rect x="70" y="354" width="12" height="12" fill="#8a8f98"/>
 <text x="86" y="364" font-size="12" fill="#333">baseline</text>

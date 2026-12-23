@@ -149,10 +149,79 @@ static int module_contains(const void *addr)
 }
 
  
- 
- 
+static int wide_contains_ci(const wchar_t *hay, const char *needle)
+{
+	if (!hay || !needle || !*needle)
+		return 0;
+	for (u32 i = 0; hay[i]; i++) {
+		u32 j = 0;
+		while (needle[j]) {
+			wchar_t a = hay[i + j];
+			char b = needle[j];
+			if (a >= L'A' && a <= L'Z')
+				a = (wchar_t)(a + 32);
+			if (b >= 'A' && b <= 'Z')
+				b = (char)(b + 32);
+			if (a != (wchar_t)b)
+				break;
+			j++;
+		}
+		if (!needle[j])
+			return 1;
+	}
+	return 0;
+}
 
  
+static int is_clr_jit_module(const wchar_t *name)
+{
+	char n0[] = { 'm','s','c','o','r','e','e','.','d','l','l',0 };
+	char n1[] = { 'c','l','r','j','i','t','.','d','l','l',0 };
+	char n2[] = { 'm','s','c','o','r','l','i','b',0 };
+	char n3[] = { 'c','l','r','.','d','l','l',0 };
+	char n4[] = { 'c','o','r','e','c','l','r','.','d','l','l',0 };
+	char n5[] = { 'm','s','c','o','r','w','k','s','.','d','l','l',0 };
+	char n6[] = { 's','y','s','t','e','m','.','p','r','i','v','a','t','e',
+	              '.','c','o','r','e','l','i','b','.','d','l','l',0 };
+	return wide_contains_ci(name, n0) || wide_contains_ci(name, n1) ||
+	       wide_contains_ci(name, n2) || wide_contains_ci(name, n3) ||
+	       wide_contains_ci(name, n4) || wide_contains_ci(name, n5) ||
+	       wide_contains_ci(name, n6);
+}
+
+ 
+static int clr_jit_thread(const void *addr)
+{
+	u64 a = (u64)(ULONG_PTR)addr;
+#if IS64
+	u8 *peb = (u8 *)__readgsqword(0x60);
+	u8 *ldr = *(u8 **)(peb + 0x18);
+	u8 *head = ldr + 0x10;
+#else
+	u8 *peb = (u8 *)__readfsdword(0x30);
+	u8 *ldr = *(u8 **)(peb + 0x0C);
+	u8 *head = ldr + 0x0C;
+#endif
+	u8 *cur = *(u8 **)head;
+	while (cur && cur != head) {
+#if IS64
+		u64 base = *(u64 *)(cur + 0x30);
+		u32 size = *(u32 *)(cur + 0x40);
+		u16 len = *(u16 *)(cur + 0x58);
+		wchar_t *buf = *(wchar_t **)(cur + 0x60);
+#else
+		u64 base = *(u32 *)(cur + 0x18);
+		u32 size = *(u32 *)(cur + 0x20);
+		u16 len = *(u16 *)(cur + 0x2C);
+		wchar_t *buf = *(wchar_t **)(cur + 0x30);
+#endif
+		if (base && size && a >= base && a < base + size)
+			return (len >= 2 && buf) ? is_clr_jit_module(buf) : 0;
+		cur = *(u8 **)cur;
+	}
+	return 0;
+}
+
  
 #if IS64
 typedef struct {
@@ -397,7 +466,8 @@ static int check_hidden_threads(tCreateToolhelp32Snapshot snapshot,
 				if (query_thread(thread,
 				                 THREAD_QUERY_SET_WIN32_START_ADDRESS,
 				                 &start, (u32)sizeof(start), 0) >= 0 &&
-				    start && !module_contains(start))
+				    start && !module_contains(start) &&
+				    !clr_jit_thread(start))
 					hit = 1;
 				close_handle(thread);
 			}

@@ -55,7 +55,7 @@ umbra.exe input.exe output.exe [options]
 | `--private-iat` | build a private IAT with per-slot keys |
 | `--lzma` | LZMA-compress decoy section payloads |
 | `--decoys N` | number of decoy sections (default 8) |
-| `--seed HEX` | 32-bit seed (default random) |
+| `--seed HEX` | master key, 1..64 hex digits (default random) |
 | `--stub PATH` | stub blob (default `build\stub\<arch>\stub.bin`) |
 | `--stub-entry HEX` / `--stub-tls-entry HEX` | stub / TLS entry offsets |
 | `--cfg-policy POLICY` | guard CFG policy: `remap`, `preserve`, `strict` |
@@ -101,7 +101,11 @@ Stub runtime configuration is written into the stub slot area: bit 0 = enforce t
 
 ## Dropper
 
-`build\dropper.exe` carries its payload as a C array XOR-encrypted with the xorshift32 keystream seeded with `0x12345678` (`tools\make_payload.py` generates `payload.h`; `src\dropper.cpp` decodes it). It writes the payload to `%TEMP%`, runs it, waits for it and returns the payload exit code.
+`build\dropper.exe` carries its payload as a C array encrypted with a fresh
+256-bit ChaCha20 key and nonce per build (`tools\make_payload.py` generates
+`payload.h`; `src\dropper.cpp` decrypts it). Instead of writing it to `%TEMP%`,
+it maps it in memory and runs it as the image of a suspended child process,
+returning the payload exit code.
 
 ## Benchmarks
 

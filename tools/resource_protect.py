@@ -6,10 +6,10 @@ import struct
 import sys
 import tempfile
 
+import umbra_crypto
+
 MASK32 = 0xFFFFFFFF
-FNV_OFFSET = 0x811C9DC5
-FNV_PRIME = 0x01000193
-NXRS_TAG = 0x4E585253
+NXRS_TAG = b"NXRS"
 NXRS_VERSION = 1
 TABLE_SECTION = b".nxres"
 TABLE_SECTION_CHARS = 0x40000040  
@@ -17,7 +17,7 @@ RT_MANIFEST = 24
 RT_VERSION = 16
 MUI_TYPE_NAME = "MUI"
 VS_FIXEDFILEINFO_SIG = 0xFEEF04BD
-DEFAULT_TEST_SEED = 0x12345678
+DEFAULT_TEST_SEED = "1234ABCD"
 
 
 class PeError(Exception):
@@ -48,53 +48,23 @@ def align(v, a):
 
 
 
-def mix32(seed, rva):
-    
-    x = (seed ^ ((rva * 0x9E3779B1) & MASK32)) & MASK32
-    x ^= x >> 16
-    x = (x * 0x85EBCA6B) & MASK32
-    x ^= x >> 13
-    x = (x * 0xC2B2AE35) & MASK32
-    x ^= x >> 16
-    return x
+ZERO_NONCE = b"\0" * 12
 
 
-def kdf(seed, typ, name, lang, nonce):
-    
-    k = mix32(seed, typ)
-    k = mix32(k, name)
-    k = mix32(k, lang)
-    return mix32(k, nonce)
+def leaf_nonce(key, data_rva, size):
+    msg = b"NXRS-NONCE" + struct.pack("<II", data_rva & MASK32,
+                                     size & MASK32)
+    return int.from_bytes(umbra_crypto.hmac_sha256(key, msg)[:4], "little")
 
 
-def leaf_nonce(seed, data_rva, size):
-    return mix32(seed ^ 0x4E585253, data_rva ^ ((size * 0x9E3779B1) & MASK32))
-
-
-class XorShift32:
-    
-
-    def __init__(self, seed):
-        self.state = (seed & MASK32) or 0x9E3779B9
-
-    def next32(self):
-        s = self.state
-        s ^= (s << 13) & MASK32
-        s ^= s >> 17
-        s ^= (s << 5) & MASK32
-        self.state = s & MASK32
-        return self.state
-
-    def bytes(self, n):
-        out = bytearray()
-        while len(out) < n:
-            out += struct.pack("<I", self.next32())
-        return bytes(out[:n])
+def kdf(key, typ, name, lang, nonce):
+    msg = struct.pack("<IIII", typ & MASK32, name & MASK32,
+                     lang & MASK32, nonce & MASK32)
+    return umbra_crypto.hmac_sha256(key, msg)
 
 
 def crypt(buf, key):
-    ks = XorShift32(key).bytes(len(buf))
-    return bytes(a ^ b for a, b in zip(buf, ks))
+    return umbra_crypto.chacha20_xor(bytes(buf), key, ZERO_NONCE)
 
 
 
@@ -213,33 +183,29 @@ def parse_resource_tree(pe):
 
 
 
-def nxrs_magic(seed):
+def nxrs_magic(key):
     
-    x = (seed ^ ((NXRS_TAG * 0x9E3779B1) & MASK32)) & MASK32
-    x ^= x >> 16
-    x = (x * 0x85EBCA6B) & MASK32
-    x ^= x >> 13
-    x = (x * 0xC2B2AE35) & MASK32
-    x ^= x >> 16
-    return struct.pack("<I", x)
+    return umbra_crypto.hmac_sha256(key, NXRS_TAG)[:4]
 
 
-def build_side_table(entries, seed):
+def build_side_table(entries, key):
     records = bytearray()
     for e in entries:
         records += struct.pack("<IIIIII", e["type"], e["name"], e["lang"],
                                e["data_rva"], e["size"], e["nonce"])
-    header = struct.pack("<4sHHII", nxrs_magic(seed), NXRS_VERSION, 0,
-                         len(entries), seed)
+    header = (nxrs_magic(key) + struct.pack("<HHI", NXRS_VERSION, 0,
+                                           len(entries)) + bytes(key))
     return bytes(header) + bytes(records)
 
 
 def parse_side_table(data, off):
-    magic, ver, flags, count, seed = struct.unpack_from("<4sHHII", data, off)
+    magic, ver, flags, count = struct.unpack_from("<4sHHI", data, off)
+    key = bytes(data[off + 12:off + 44])
     recs = []
     for i in range(count):
-        recs.append(struct.unpack_from("<IIIIII", data, off + 16 + 24 * i))
-    return dict(magic=magic, ver=ver, flags=flags, count=count, seed=seed, records=recs)
+        recs.append(struct.unpack_from("<IIIIII", data, off + 44 + 24 * i))
+    return dict(magic=magic, ver=ver, flags=flags, count=count, key=key,
+                records=recs)
 
 
 def type_name(pe, typ):
@@ -319,8 +285,11 @@ def update_checksum(pe):
     struct.pack_into("<I", data, off, (total + len(data)) & MASK32)
 
 
-def protect_bytes(src, seed, table_name=TABLE_SECTION):
+def protect_bytes(src, key, table_name=TABLE_SECTION):
     
+    key = bytes(key)
+    if len(key) != umbra_crypto.KEY_SIZE:
+        raise ProtectError("NXRS key must be 32 bytes")
     data = bytearray(src)
     pe = PE(data)
     leaves = parse_resource_tree(pe)
@@ -349,10 +318,10 @@ def protect_bytes(src, seed, table_name=TABLE_SECTION):
             continue
         seen.add(key_ident)
         off = pe.rva_to_off(leaf.data_rva, leaf.size)
-        nonce = leaf_nonce(seed, leaf.data_rva, leaf.size)
-        key = kdf(seed, leaf.type, leaf.name, leaf.lang, nonce)
+        nonce = leaf_nonce(key, leaf.data_rva, leaf.size)
+        leaf_key = kdf(key, leaf.type, leaf.name, leaf.lang, nonce)
         blob = bytes(data[off:off + leaf.size])
-        data[off:off + leaf.size] = crypt(blob, key)
+        data[off:off + leaf.size] = crypt(blob, leaf_key)
         entries.append(dict(type=leaf.type, name=leaf.name, lang=leaf.lang,
                             data_rva=leaf.data_rva, size=leaf.size, nonce=nonce))
         protected += 1
@@ -360,7 +329,7 @@ def protect_bytes(src, seed, table_name=TABLE_SECTION):
     table_rva = 0
     table_size = 0
     if entries:
-        table = build_side_table(entries, seed)
+        table = build_side_table(entries, key)
         table_size = len(table)
         table_rva = append_section(pe, table_name, table, TABLE_SECTION_CHARS)
         update_checksum(pe)
@@ -368,14 +337,14 @@ def protect_bytes(src, seed, table_name=TABLE_SECTION):
     info = dict(leaves=len(leaves), protected=protected,
                 skipped_manifest=skipped_manifest,
                 skipped_version=skipped_version, skipped_mui=skipped_mui,
-                seed=seed, table_rva=table_rva, table_size=table_size)
+                key=key, table_rva=table_rva, table_size=table_size)
     return bytes(data), info
 
 
-def protect_file(src, dst, seed, table_name=TABLE_SECTION):
+def protect_file(src, dst, key, table_name=TABLE_SECTION):
     with open(src, "rb") as f:
         src_data = f.read()
-    out, info = protect_bytes(src_data, seed, table_name)
+    out, info = protect_bytes(src_data, key, table_name)
     with open(dst, "wb") as f:
         f.write(out)
     return info
@@ -385,7 +354,7 @@ def protect_file(src, dst, seed, table_name=TABLE_SECTION):
 
 
 
-def self_test(path, seed):
+def self_test(path, key):
     results = []
 
     def check(label, ok):
@@ -401,13 +370,13 @@ def self_test(path, seed):
     out_dir = os.path.join(tempfile.gettempdir(), "resource_protect_selftest")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, os.path.basename(path) + ".nxres.exe")
-    protect_file(path, out_path, seed)
+    protect_file(path, out_path, key)
     with open(out_path, "rb") as f:
         out_data = bytearray(f.read())
     pe1 = PE(out_data)
     print("input  : %s" % path)
     print("output : %s" % out_path)
-    print("seed   : 0x%08X" % seed)
+    print("key    : %s" % umbra_crypto.key_hex(key))
 
     sec = next((s for s in pe1.sections if s["name"] == TABLE_SECTION), None)
     if sec is None:
@@ -419,9 +388,9 @@ def self_test(path, seed):
         return 0 if passed == len(results) else 1
     check("side-table section .nxres exists", True)
     st = parse_side_table(out_data, sec["rawptr"])
-    check("side-table magic NXRS, version 1, flags 0, seed 0x%08X" % seed,
-          st["magic"] == nxrs_magic(seed) and st["ver"] == NXRS_VERSION
-          and st["flags"] == 0 and st["seed"] == seed)
+    check("side-table magic NXRS, version 1, flags 0, 256-bit key",
+          st["magic"] == nxrs_magic(key) and st["ver"] == NXRS_VERSION
+          and st["flags"] == 0 and st["key"] == key)
     expect = [l for l in leaves0 if (l.type & 0x7FFFFFFF) != RT_MANIFEST
               and not has_vs_version_signature(pe0, l)
               and type_name(pe0, l.type) != MUI_TYPE_NAME
@@ -434,9 +403,9 @@ def self_test(path, seed):
 
     bad = []
     for typ, name, lang, rva, size, nonce in st["records"]:
-        key = kdf(seed, typ, name, lang, nonce)
+        leaf_key = kdf(st["key"], typ, name, lang, nonce)
         off = pe1.rva_to_off(rva, size)
-        plain = crypt(bytes(out_data[off:off + size]), key)
+        plain = crypt(bytes(out_data[off:off + size]), leaf_key)
         off0 = pe0.rva_to_off(rva, size)
         if plain != bytes(orig_data[off0:off0 + size]):
             bad.append(rva)
@@ -467,7 +436,7 @@ def self_test(path, seed):
 
 
 def parse_seed(text):
-    return int(text, 16) & MASK32
+    return umbra_crypto.parse_key(text)
 
 
 def main(argv=None):
@@ -475,32 +444,32 @@ def main(argv=None):
         description="Resource-protection rewriter with NXRS side table")
     ap.add_argument("input", nargs="?", help="input exe")
     ap.add_argument("output", nargs="?", help="output exe")
-    ap.add_argument("--seed", default=None, help="32-bit seed, hex")
+    ap.add_argument("--seed", default=None, help="master key, hex (1..64 digits)")
     ap.add_argument("--self-test", metavar="EXE", default=None,
                     help="protect EXE to a temp file and verify statically")
     args = ap.parse_args(argv)
 
     if args.self_test:
-        seed = parse_seed(args.seed) if args.seed else DEFAULT_TEST_SEED
+        key = parse_seed(args.seed) if args.seed else parse_seed(DEFAULT_TEST_SEED)
         try:
-            return self_test(args.self_test, seed)
+            return self_test(args.self_test, key)
         except (PeError, ProtectError, OSError) as exc:
             print("FAIL  %s" % exc)
             return 1
 
     if not args.input or not args.output:
         ap.error("input and output are required")
-    seed = parse_seed(args.seed) if args.seed else int.from_bytes(os.urandom(4), "little")
+    key = parse_seed(args.seed) if args.seed else os.urandom(32)
     try:
-        info = protect_file(args.input, args.output, seed)
+        info = protect_file(args.input, args.output, key)
     except (PeError, ProtectError, OSError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
-    print("seed 0x%08X: %d leaves, %d encrypted, %d manifest / %d version / "
+    print("key %s: %d leaves, %d encrypted, %d manifest / %d version / "
           "%d MUI skipped"
-          % (info["seed"], info["leaves"], info["protected"],
-             info["skipped_manifest"], info["skipped_version"],
-             info["skipped_mui"]))
+          % (umbra_crypto.key_hex(info["key"]), info["leaves"],
+             info["protected"], info["skipped_manifest"],
+             info["skipped_version"], info["skipped_mui"]))
     if info["table_rva"]:
         print(".nxres RVA 0x%X size 0x%X -> %s"
               % (info["table_rva"], info["table_size"], args.output))

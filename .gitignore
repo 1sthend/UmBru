@@ -16,6 +16,7 @@ __pycache__/
 bench/Strings/
 bench/Handle/
 bench/Procdump/
+bench/DotNet/
 bench/out/
 bench/*.zip
 

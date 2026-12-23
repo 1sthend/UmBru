@@ -54,7 +54,7 @@ umbra.exe input.exe output.exe [options]
 | `--private-iat` | 슬롯별 키를 쓰는 사설 IAT 생성 |
 | `--lzma` | 디코이 섹션 페이로드 LZMA 압축 |
 | `--decoys N` | 디코이 섹션 수 (기본 8) |
-| `--seed HEX` | 32비트 시드 (기본 랜덤) |
+| `--seed HEX` | 마스터 키, 16진수 1..64자리 (기본 랜덤) |
 | `--stub PATH` | 스텁 블롭 (기본 `build\stub\<arch>\stub.bin`) |
 | `--stub-entry HEX` / `--stub-tls-entry HEX` | 스텁 / TLS 엔트리 오프셋 |
 | `--cfg-policy POLICY` | 가드 CFG 정책: `remap`, `preserve`, `strict` |
@@ -101,9 +101,10 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 
 ## 드로퍼
 
-`build\dropper.exe`는 xorshift32(시드 `0x12345678`) 키스트림으로 XOR 암호화한
-C 배열 페이로드를 담습니다(`tools\make_payload.py`가 `payload.h` 생성,
-`src\dropper.cpp`가 디코드). `%TEMP%`에 쓰고 실행한 뒤 종료 코드를 반환합니다.
+`build\dropper.exe`는 빌드마다 새로 생성되는 256비트 ChaCha20 키와 논스로
+암호화한 C 배열 페이로드를 담습니다(`tools\make_payload.py`가 `payload.h` 생성,
+`src\dropper.cpp`가 복호화). `%TEMP%`에 쓰지 않고 메모리에 매핑한 뒤 서스펜드된
+자식 프로세스의 이미지로 실행하고, 그 종료 코드를 반환합니다.
 
 ## 벤치마크
 

@@ -6,15 +6,18 @@ import struct
 import sys
 import tempfile
 
+import umbra_crypto
+
 MASK32 = 0xFFFFFFFF
 FNV_OFFSET = 0x811C9DC5
 FNV_PRIME = 0x01000193
-NXIT_TAG = 0x4E584954
+NXIT_TAG = b"NXIT"
 NXIT_VERSION = 1
-FNV_SALT_TAG = 0x51F70001
+NXIT_SALT_LABEL = b"NXIT-SALT"
+NXIT_POOL_NONCE = b"NXIT-POOL\0\0\0"
 TABLE_SECTION = b".nxit"
 TABLE_SECTION_CHARS = 0x40000040  
-DEFAULT_TEST_SEED = 0x12345678
+DEFAULT_TEST_SEED = "1234ABCD"
 
 CRT_DLLS = ("msvcrt.dll", "ucrtbase.dll")
 CRT_DLL_PREFIXES = ("api-ms-win-crt-",)
@@ -139,45 +142,31 @@ def mix32(seed, rva):
     return x
 
 
-def fnv_salt(seed):
+def fnv_salt(key):
     
-    return mix32(seed, FNV_SALT_TAG)
+    return int.from_bytes(umbra_crypto.hmac_sha256(key, NXIT_SALT_LABEL)[:4],
+                          "little")
 
 
-def nxit_magic(seed):
+def nxit_magic(key):
     
-    return struct.pack("<I", mix32(seed, NXIT_TAG))
+    return umbra_crypto.hmac_sha256(key, NXIT_TAG)[:4]
+
+
+def slot_key(key, iat_rva):
+    
+    msg = b"NXIT-SLOT" + struct.pack("<I", iat_rva & MASK32)
+    return int.from_bytes(umbra_crypto.hmac_sha256(key, msg)[:4], "little") or 1
+
+
+def pool_crypt(buf, key):
+    return umbra_crypto.chacha20_xor(bytes(buf), key, NXIT_POOL_NONCE)
 
 
 def salted_func_hash(func, ordinal, salt):
     
     h = func_hash(func, ordinal)
     return (h & 0x80000000) | ((h ^ salt) & 0x7FFFFFFF)
-
-
-class XorShift32:
-    
-
-    def __init__(self, seed):
-        self.state = (seed & MASK32) or 0x9E3779B9
-
-    def next32(self):
-        s = self.state
-        s ^= (s << 13) & MASK32
-        s ^= s >> 17
-        s ^= (s << 5) & MASK32
-        self.state = s & MASK32
-        return self.state
-
-    def bytes(self, n):
-        out = bytearray()
-        while len(out) < n:
-            out += struct.pack("<I", self.next32())
-        return bytes(out[:n])
-
-
-def xor_keystream(buf, seed):
-    return bytes(a ^ b for a, b in zip(buf, XorShift32(seed).bytes(len(buf))))
 
 
 
@@ -435,7 +424,7 @@ def parse_imports(pe, keep_delay_helper=True):
 
 
 
-def build_side_table(imports, seed):
+def build_side_table(imports, key):
     dlls = []
     seen = set()
     for imp in imports:
@@ -444,30 +433,31 @@ def build_side_table(imports, seed):
             seen.add(low)
             dlls.append(low)
 
-    salt = fnv_salt(seed)
+    salt = fnv_salt(key)
     records = bytearray()
     for imp in imports:
-        key = mix32(seed, imp.iat_rva)
+        rkey = slot_key(key, imp.iat_rva)
         dh = hash_name(imp.dll) ^ salt
         fh = salted_func_hash(imp.func, imp.ordinal, salt)
-        records += struct.pack("<IIII", dh ^ key, fh ^ key, imp.iat_rva, key)
+        records += struct.pack("<IIII", dh ^ rkey, fh ^ rkey, imp.iat_rva, rkey)
 
     pool = b"".join(n.encode("latin-1") + b"\0" for n in dlls)
-    pool = xor_keystream(pool, seed)
+    pool = pool_crypt(pool, key)
 
-    header = struct.pack("<4sHHII", nxit_magic(seed), NXIT_VERSION, 0,
-                         len(imports), seed)
+    header = nxit_magic(key) + struct.pack("<HHI", NXIT_VERSION, 0,
+                                          len(imports)) + bytes(key)
     return bytes(header) + bytes(records) + pool, dlls
 
 
 def parse_side_table(data, off):
-    magic, ver, flags, count, seed = struct.unpack_from("<4sHHII", data, off)
+    magic, ver, flags, count = struct.unpack_from("<4sHHI", data, off)
+    key = bytes(data[off + 12:off + 44])
     recs = []
     for i in range(count):
-        dh, fh, rva, key = struct.unpack_from("<IIII", data, off + 16 + 16 * i)
-        recs.append((dh ^ key, fh ^ key, rva, key))
-    return dict(magic=magic, ver=ver, flags=flags, count=count, seed=seed,
-                records=recs, pool_off=off + 16 + 16 * count)
+        dh, fh, rva, rkey = struct.unpack_from("<IIII", data, off + 44 + 16 * i)
+        recs.append((dh ^ rkey, fh ^ rkey, rva, rkey))
+    return dict(magic=magic, ver=ver, flags=flags, count=count, key=key,
+                records=recs, pool_off=off + 44 + 16 * count)
 
 
 
@@ -598,8 +588,11 @@ def update_checksum(pe):
     struct.pack_into("<I", data, off, (total + len(data)) & MASK32)
 
 
-def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
+def protect_bytes(src, key, allow_tls=False, keep_delay_helper=True,
                   keep_crt=False, table_name=TABLE_SECTION):
+    key = bytes(key)
+    if len(key) != umbra_crypto.KEY_SIZE:
+        raise ProtectError("NXIT key must be 32 bytes")
     data = bytearray(src)
     pe = PE(data)
     tls = check_target(pe, allow_tls)
@@ -621,7 +614,7 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
     slots = {r: v for r, v in all_slots.items() if r in dropped_slots}
     xor_slots = {r: v for r, v in slots.items() if r not in kept_slots}
     keep_regions = [r for x in kept for r in x.regions]
-    table, dlls = build_side_table(imports, seed)
+    table, dlls = build_side_table(imports, key)
 
     iat_rva, iat_size = pe.dir(12)
     iat_holes = [(r, r + pe.ptr) for r in all_slots]
@@ -647,15 +640,16 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
 
     mask = pe.ptr_mask()
     for slot_rva in sorted(xor_slots):
-        key = mix32(seed, slot_rva)
+        rkey = slot_key(key, slot_rva)
         off = pe.rva_to_off(slot_rva, pe.ptr)
-        val = (xor_slots[slot_rva] ^ key) & mask
+        val = (xor_slots[slot_rva] ^ rkey) & mask
         data[off:off + pe.ptr] = val.to_bytes(pe.ptr, "little")
 
     for start, end in scrub:
         off = pe.rva_to_off(start, end - start)
-        for k in range(end - start):
-            data[off + k] = mix32(seed, start + k) & 0xFF
+        nonce = struct.pack("<I", start & MASK32) + b"SCRUB\0\0\0"
+        filler = umbra_crypto.chacha20_xor(b"\0" * (end - start), key, nonce)
+        data[off:off + (end - start)] = filler
 
     pe.set_dir(11, 0, 0)
     pe.set_dir(12, 0, 0)
@@ -678,7 +672,7 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
     update_checksum(pe)
 
     info = dict(imports=len(imports), dlls=len(dlls), slots=len(slots),
-                seed=seed, table_rva=table_rva,
+                key=key, table_rva=table_rva,
                 table_size=len(table) if imports else 0,
                 removed_relocs=removed_relocs,
                 delay=sum(1 for i in imports if i.delay),
@@ -688,11 +682,11 @@ def protect_bytes(src, seed, allow_tls=False, keep_delay_helper=True,
     return bytes(data), info
 
 
-def protect_file(src, dst, seed, allow_tls=False, keep_delay_helper=True,
+def protect_file(src, dst, key, allow_tls=False, keep_delay_helper=True,
                  keep_crt=False, table_name=TABLE_SECTION):
     with open(src, "rb") as f:
         src_data = f.read()
-    out, info = protect_bytes(src_data, seed, allow_tls, keep_delay_helper,
+    out, info = protect_bytes(src_data, key, allow_tls, keep_delay_helper,
                               keep_crt, table_name)
     with open(dst, "wb") as f:
         f.write(out)
@@ -703,7 +697,7 @@ def protect_file(src, dst, seed, allow_tls=False, keep_delay_helper=True,
 
 
 
-def self_test(path, seed, keep_crt=False):
+def self_test(path, key, keep_crt=False):
     results = []
 
     def check(label, ok):
@@ -726,13 +720,14 @@ def self_test(path, seed, keep_crt=False):
     out_dir = os.path.join(tempfile.gettempdir(), "import_protect_selftest")
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, os.path.basename(path) + ".nxit.exe")
-    protect_file(path, out_path, seed, allow_tls=True, keep_crt=keep_crt)
+    protect_file(path, out_path, key, allow_tls=True, keep_crt=keep_crt)
     with open(out_path, "rb") as f:
         out_data = bytearray(f.read())
     pe1 = PE(out_data)
     print("input  : %s" % path)
     print("output : %s" % out_path)
-    print("seed   : 0x%08X%s" % (seed, " (--keep-crt)" if keep_crt else ""))
+    print("key    : %s%s" % (umbra_crypto.key_hex(key),
+                            " (--keep-crt)" if keep_crt else ""))
 
     if keep_crt:
         check("import directory kept, bound/IAT/delay directories are zero",
@@ -763,25 +758,22 @@ def self_test(path, seed, keep_crt=False):
     else:
         check("side-table section .nxit exists", bool(protected))
         st = parse_side_table(out_data, sec["rawptr"])
-        check("side-table magic NXIT, version 1, flags 0, seed 0x%08X" % seed,
-              st["magic"] == nxit_magic(seed) and st["ver"] == NXIT_VERSION
-              and st["flags"] == 0 and st["seed"] == seed)
+        check("side-table magic NXIT, version 1, flags 0, 256-bit key",
+              st["magic"] == nxit_magic(key) and st["ver"] == NXIT_VERSION
+              and st["flags"] == 0 and st["key"] == key)
         check("side-table count %d == parsed imports %d" % (st["count"], len(protected)),
               st["count"] == len(protected))
 
-        salt = fnv_salt(seed)
-        expected = {}
-        for imp in protected:
-            key = mix32(seed, imp.iat_rva)
-            expected[(hash_name(imp.dll) ^ salt,
-                      salted_func_hash(imp.func, imp.ordinal, salt),
-                      imp.iat_rva)] = key
+        salt = fnv_salt(key)
+        expected = {(hash_name(imp.dll) ^ salt,
+                     salted_func_hash(imp.func, imp.ordinal, salt),
+                     imp.iat_rva) for imp in protected}
         got = {(dh, fh, rva) for dh, fh, rva, _ in st["records"]}
         check("all %d original (dll, func, slot) records recoverable" % len(expected),
-              all(k in got for k in expected))
+              expected == got)
 
-        pool_size = sec["vsize"] - 16 - 16 * st["count"]
-        pool = xor_keystream(bytes(out_data[st["pool_off"]:st["pool_off"] + pool_size]), seed)
+        pool_size = sec["vsize"] - 44 - 16 * st["count"]
+        pool = pool_crypt(bytes(out_data[st["pool_off"]:st["pool_off"] + pool_size]), key)
         names = [n for n in pool.split(b"\0") if n]
         expected_dlls = {imp.dll.lower().encode("latin-1") for imp in protected}
         pool_hashes = {fnv1a32(n) for n in names}
@@ -792,10 +784,15 @@ def self_test(path, seed, keep_crt=False):
               and all(fnv1a32(n) in pool_hashes for n in expected_dlls))
 
     mask = pe0.ptr_mask()
-    mask = pe0.ptr_mask()
+    table_keys = {}
+    sec1 = next((s for s in pe1.sections if s["name"] == TABLE_SECTION), None)
+    if sec1 is not None:
+        st1 = parse_side_table(out_data, sec1["rawptr"])
+        table_keys = {rva: rkey for _, _, rva, rkey in st1["records"]}
     bad = [rva for rva in xor_slots0
-           if pe1.read_ptr(rva) != ((slots0[rva] ^ mix32(seed, rva)) & mask)]
-    check("%d IAT slots equal original ^ key (%d delay slots kept)"
+           if rva not in table_keys
+           or pe1.read_ptr(rva) != ((slots0[rva] ^ table_keys[rva]) & mask)]
+    check("%d IAT slots equal original ^ per-slot key (%d delay slots kept)"
           % (len(xor_slots0), len(kept_delay0)), not bad)
     if kept_delay0:
         check("kept delay IAT slots still hold their original value",
@@ -810,11 +807,17 @@ def self_test(path, seed, keep_crt=False):
                         pe1.rva_to_off(drva, 32 * (n + 1)) + 32 * (n + 1)]
               == pe0.data[pe0.rva_to_off(drva, 32 * (n + 1)):
                           pe0.rva_to_off(drva, 32 * (n + 1)) + 32 * (n + 1)])
-        scr, _ = protect_bytes(orig_data, seed, allow_tls=True,
-                               keep_delay_helper=False)
+        scr, scr_info = protect_bytes(orig_data, key, allow_tls=True,
+                                      keep_delay_helper=False)
         pe2 = PE(bytearray(scr))
+        sec2 = next((s for s in pe2.sections if s["name"] == TABLE_SECTION), None)
+        keys2 = {}
+        if sec2 is not None:
+            st2 = parse_side_table(scr, sec2["rawptr"])
+            keys2 = {rva: rkey for _, _, rva, rkey in st2["records"]}
         check("scrub branch XORs the %d delay IAT slots" % len(kept_delay0),
-              all(pe2.read_ptr(rva) == ((slots0[rva] ^ mix32(seed, rva)) & mask)
+              all(rva in keys2 and
+                  pe2.read_ptr(rva) == ((slots0[rva] ^ keys2[rva]) & mask)
                   for rva in kept_delay0))
 
     check("TLS directory preserved", pe0.dir(9) == pe1.dir(9))
@@ -839,7 +842,7 @@ def self_test(path, seed, keep_crt=False):
 
 
 def parse_seed(text):
-    return int(text, 16) & MASK32
+    return umbra_crypto.parse_key(text)
 
 
 def main(argv=None):
@@ -862,27 +865,27 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.self_test:
-        seed = parse_seed(args.seed) if args.seed else DEFAULT_TEST_SEED
+        key = parse_seed(args.seed) if args.seed else parse_seed(DEFAULT_TEST_SEED)
         try:
-            return self_test(args.self_test, seed, keep_crt=args.keep_crt)
+            return self_test(args.self_test, key, keep_crt=args.keep_crt)
         except (PeError, ProtectError, OSError) as exc:
             print("FAIL  %s" % exc)
             return 1
 
     if not args.input or not args.output:
         ap.error("input and output are required")
-    seed = parse_seed(args.seed) if args.seed else int.from_bytes(os.urandom(4), "little")
+    key = parse_seed(args.seed) if args.seed else os.urandom(32)
     try:
-        info = protect_file(args.input, args.output, seed,
+        info = protect_file(args.input, args.output, key,
                             allow_tls=args.allow_tls,
                             keep_delay_helper=not args.scrub_delay,
                             keep_crt=args.keep_crt)
     except (PeError, ProtectError, OSError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
-    print("seed 0x%08X: %d imports (%d delay, %d delay slots kept) from %d "
+    print("key %s: %d imports (%d delay, %d delay slots kept) from %d "
           "DLLs, %d IAT slots, %d CRT imports kept in %d DLLs"
-          % (info["seed"], info["imports"], info["delay"],
+          % (umbra_crypto.key_hex(info["key"]), info["imports"], info["delay"],
              info["kept_slots"], info["dlls"], info["slots"],
              info["kept_imports"], info["kept_dlls"]))
     print(".nxit RVA 0x%X size 0x%X, %d IAT relocations removed -> %s"

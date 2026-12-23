@@ -7,13 +7,6 @@
 
 namespace {
 
-std::string hex32(unsigned value)
-{
-    char text[16];
-    std::snprintf(text, sizeof(text), "0x%08X", value);
-    return text;
-}
-
 std::string hex_value(unsigned value)
 {
     char text[16];
@@ -52,7 +45,7 @@ std::string find_pipeline_script()
 }
 
 std::vector<std::string> build_pipeline_args(const Options &options,
-                                            unsigned seed)
+                                            const std::string &seed)
 {
     std::vector<std::string> args;
     std::string python = env_value("UMBRA_PYTHON");
@@ -61,7 +54,7 @@ std::vector<std::string> build_pipeline_args(const Options &options,
     args.push_back(options.input);
     args.push_back(options.output);
     args.push_back("--seed");
-    args.push_back(hex32(seed));
+    args.push_back(seed);
     args.push_back("--decoys");
     args.push_back(std::to_string(options.decoys));
     args.push_back("--cfg-policy");

@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import import_protect
 import resource_protect
 import slot_codec
+import umbra_crypto
+import fingerprint
 
 SECTION_ALIGN = 0x1000
 SCN_RX = 0x60000020
@@ -24,9 +26,8 @@ STUB_DECISION_SLOT = 0x408
 STUB_CONFIG_SLOT = 0x40C  
 STUB_TLS_INDEX_SLOT = 0x410  
 STUB_TLS_ORIG_SLOT = 0x414   
-STUB_REGION_SLOT = 0x418  
-STUB_MAGIC = 0x3153584E   
-CFG_SECTION = b".cfgrm"   
+STUB_REGION_SLOT = 0x418
+STUB_MARKER_SLOT = 0x424
 
 
 GUARD_CF_INSTRUMENTED = 0x00000100
@@ -116,16 +117,18 @@ def nxit_iat_slots(d, pe, table_rva):
     
     if not table_rva:
         return set()
-    off = rva_to_off(pe, table_rva, 16)
+    off = rva_to_off(pe, table_rva, 44)
     if off is None:
         return set()
-    magic, ver, flags, count, seed = struct.unpack_from("<4sHHII", d, off)
-    if magic != import_protect.nxit_magic(seed) or ver != 1 or count > 4096:
+    magic, ver, flags, count = struct.unpack_from("<4sHHI", d, off)
+    key = bytes(d[off + 12:off + 44])
+    if magic != import_protect.nxit_magic(key) or ver != 1 or count > 4096:
         return set()
-    return {struct.unpack_from("<I", d, off + 16 + 16 * i + 8)[0] for i in range(count)}
+    return {struct.unpack_from("<I", d, off + 44 + 16 * i + 8)[0]
+            for i in range(count)}
 
 
-def plan_iat_split(sections, slots):
+def plan_iat_split(sections, slots, names):
     
     by_sec = {}
     for rva in slots:
@@ -149,11 +152,10 @@ def plan_iat_split(sections, slots):
         iat_no += 1
         
         
-        # deliberately not a ".nx*" name: first_stage must not treat the
+        # deliberately not a decoy-marker name: first_stage must not treat the
         # split IAT pages as decoy payloads, and the name itself should not
         # be a recognizable marker.
-        name = (b".i" + bytes([random.choice(b"abcdefghijklmnopqrstuvwxyz")]) +
-                b"at%d" % iat_no)[:8]
+        name = names.iat(iat_no)
         if lo == s["va"] and hi >= sec_end:
             
             pieces.append(dict(name=name, va=s["va"], vs=s["vs"],
@@ -587,13 +589,16 @@ def reloc_targets(pe, d):
     return out
 
 
-def encrypt(payload, key):
-    out = bytearray(struct.pack("<I", key))
-    k = key
-    for i, b in enumerate(payload):
-        k = ((k << 1) | (k >> 31)) & 0xFFFFFFFF
-        out.append(b ^ ((k + i) & 0xFF))
-    return bytes(out)
+def decoy_stream_key(key, rva, size):
+    return umbra_crypto.sha256(b"UMBRA-DECOY-v2" +
+                              struct.pack("<III", key & 0xFFFFFFFF,
+                                          rva & 0xFFFFFFFF,
+                                          size & 0xFFFFFFFF))
+
+
+def encrypt(payload, key, rva, size):
+    stream = umbra_crypto.chacha20_xor(payload, decoy_stream_key(key, rva, size))
+    return bytes(struct.pack("<I", key) + stream)
 
 
 def main():
@@ -650,7 +655,12 @@ def main():
         argv.remove("--resource-protect")
     if "--seed" in argv:
         i = argv.index("--seed")
-        nxit_seed = int(argv[i + 1], 16) & 0xFFFFFFFF
+        nxit_seed = umbra_crypto.parse_key(argv[i + 1])
+        del argv[i:i + 2]
+    fp_path = None
+    if "--fp" in argv:
+        i = argv.index("--fp")
+        fp_path = argv[i + 1]
         del argv[i:i + 2]
     allow_tls_flag = "--allow-tls" in argv
     if allow_tls_flag:
@@ -664,8 +674,13 @@ def main():
 
     src, dst = argv[0], argv[1]
     want = int(argv[2]) if len(argv) > 2 else 32
-    base_key = int(argv[3], 16) if len(argv) > 3 else random.getrandbits(32)
-    random.seed(base_key)
+    if len(argv) > 3:
+        nxit_seed = umbra_crypto.parse_key(argv[3])
+    if nxit_seed is None:
+        nxit_seed = os.urandom(32)
+    master = nxit_seed
+    base_key = int.from_bytes(nxit_seed, "little")
+    random.seed(master)
     # per-build names for the import/resource side tables; they must not look
     # like the ".nx*" decoy sections or first_stage would try to decrypt them.
     name_tag = "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
@@ -676,11 +691,12 @@ def main():
         print("--import-protect/--resource-protect require --stub/--stub32 "
               "(nothing would resolve the IAT or decrypt the resources)")
         return 1
-    if (do_imports or do_resources) and nxit_seed is None:
-        nxit_seed = base_key
-
     d = bytearray(open(src, "rb").read())
     pre = parse(d)
+    # per-target section names; reserved sections and the stub never share
+    # the decoy marker so first_stage only decrypts actual decoys.
+    names = fingerprint.Names(base_key, [s["name"] for s in pre["sections"]])
+    fp = fingerprint.load(fp_path)
     if pre["pe32p"]:
         chosen_stub = stub_path or stub32_path
     else:
@@ -697,24 +713,24 @@ def main():
                                               allow_tls=use_tls or allow_tls_flag,
                                               keep_delay_helper=not scrub_delay,
                                               keep_crt=keep_crt,
-                                              table_name=nxit_name)
+                                              table_name=names.nxit)
         d = bytearray(d)
         table_rva = info["table_rva"]
-        print("imports: %d records, %d DLLs, seed 0x%08X, .nxit RVA 0x%X%s" % (
-            info["imports"], info["dlls"], nxit_seed, table_rva,
-            " (TLS allowed)" if use_tls else ""))
+        print("imports: %d records, %d DLLs, key %s, .nxit RVA 0x%X%s" % (
+            info["imports"], info["dlls"], umbra_crypto.key_hex(nxit_seed),
+            table_rva, " (TLS allowed)" if use_tls else ""))
     if do_resources:
         
         
         import_protect.expand_headers(import_protect.PE(d), 40)
         d, info = resource_protect.protect_bytes(bytes(d), nxit_seed,
-                                                 table_name=nxrs_name)
+                                                 table_name=names.nxres)
         d = bytearray(d)
         res_rva = info["table_rva"]
         print("resources: %d leaves, %d encrypted, %d manifest skipped, "
-              "seed 0x%08X, .nxres RVA 0x%X" % (
+              "key %s, .nxres RVA 0x%X" % (
                   info["leaves"], info["protected"], info["skipped_manifest"],
-                  nxit_seed, res_rva))
+                  umbra_crypto.key_hex(nxit_seed), res_rva))
 
     pe = parse(d)
     
@@ -739,8 +755,8 @@ def main():
         split = None
         split_extra = 0
         if do_imports:
-            split, split_extra = plan_iat_split(pe["sections"],
-                                                nxit_iat_slots(d, pe, table_rva))
+            split, split_extra = plan_iat_split(
+                pe["sections"], nxit_iat_slots(d, pe, table_rva), names)
 
         
         
@@ -812,11 +828,14 @@ def main():
         
         
         
-        struct.pack_into("<I", sd, stub_entry + STUB_MAGIC_SLOT, STUB_MAGIC)
+        struct.pack_into("<I", sd, stub_entry + STUB_MAGIC_SLOT,
+                         fp["stub_magic"] ^ fp["stub_magic_key"])
         struct.pack_into("<I", sd, stub_entry + STUB_ENTRY_SLOT, pe["entry"])
         struct.pack_into("<I", sd, stub_entry + STUB_TABLE_SLOT, table_rva)
         struct.pack_into("<I", sd, stub_entry + STUB_RES_SLOT, res_rva)
         struct.pack_into("<I", sd, stub_entry + STUB_CONFIG_SLOT, stub_config)
+        struct.pack_into("<I", sd, stub_entry + STUB_MARKER_SLOT,
+                         names.marker_word())
         if use_tls and tls_info["first_callback_rva"]:
             struct.pack_into("<I", sd, stub_entry + STUB_TLS_INDEX_SLOT,
                              tls_info["index_rva"])
@@ -826,7 +845,7 @@ def main():
         # into a stack copy at entry and the packer tools patch it through
         # slot_codec as well.
         slot_codec.encode(sd, stub_entry)
-        new_sections.append(dict(name=b".stub0", data=bytes(sd), stub=True,
+        new_sections.append(dict(name=names.stub, data=bytes(sd), stub=True,
                                  chars=SCN_RX))
 
     if cfg_plan is not None:
@@ -875,21 +894,20 @@ def main():
                                       cfg_plan["stride"], len(slot_offs)))
             return content
 
-        new_sections.append(dict(name=CFG_SECTION, build=build_cfgrm,
+        new_sections.append(dict(name=names.cfg, build=build_cfgrm,
                                  stub=False, chars=SCN_RW))
 
     for i in range(count):
-        key = (base_key + i * 0x9E3779B1) & 0xFFFFFFFF
+        key = umbra_crypto.prf32(master, b"UMBRA-DECOY-KEY" +
+                                struct.pack("<I", i)) or 1
         payload = bytes(random.getrandbits(8) for _ in range(0x1000))
-        blob = encrypt(payload, key)
-        blob += b"\0" * (align(len(blob), pe["fa"]) - len(blob))
-        name = (".nx%s" % "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(5))).encode()[:8]
+        name = names.decoy(i)
         
         
         
         
         
-        new_sections.append(dict(name=name, data=bytearray(blob), stub=False,
+        new_sections.append(dict(name=name, data=bytearray(payload), stub=False,
                                  chars=SCN_RW, decoy_key=key))
 
     
@@ -908,10 +926,15 @@ def main():
         if "build" in s:
             s["data"] = s["build"](va)
         if "decoy_key" in s:
-            # store only the encrypted section key; the stub derives the
-            # mask from the section RVA/size and never sees the key in clear.
+            # encrypt the padded payload and store only the obfuscated section
+            # key; the stub derives everything else from the section RVA/size.
+            size = align(4 + len(s["data"]), pe["fa"])
+            plain = bytes(s["data"]) + b"\0" * (size - 4 - len(s["data"]))
+            stream = umbra_crypto.chacha20_xor(
+                plain, decoy_stream_key(s["decoy_key"], va, size))
+            s["data"] = bytearray(b"\0" * 4 + stream)
             struct.pack_into("<I", s["data"], 0,
-                             s["decoy_key"] ^ import_protect.mix32(va, len(s["data"])))
+                             s["decoy_key"] ^ import_protect.mix32(va, size))
         raw_size = align(len(s["data"]), pe["fa"])
         s.update(va=va, rs=raw_size, rp=raw)
         final.append(s)

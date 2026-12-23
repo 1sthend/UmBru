@@ -5,6 +5,25 @@
 #include <cstdio>
 #include <iostream>
 #include <random>
+#include <string>
+
+namespace {
+
+std::string random_seed()
+{
+    static const char digits[] = "0123456789ABCDEF";
+    std::random_device rd;
+    std::string out;
+    out.reserve(64);
+    for (int word = 0; word < 8; word++) {
+        unsigned value = rd();
+        for (int nibble = 0; nibble < 8; nibble++)
+            out.push_back(digits[(value >> (nibble * 4)) & 0xF]);
+    }
+    return out;
+}
+
+}  // namespace
 
 int main(int argc, char **argv)
 {
@@ -30,14 +49,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    unsigned seed = options.have_seed ? options.seed : std::random_device{}();
+    std::string seed = options.have_seed ? options.seed : random_seed();
 
     std::cout << "Umbra Console v1.0" << std::endl;
     std::cout << std::endl;
     std::cout << "input : " << options.input << std::endl;
     std::cout << "output: " << options.output << std::endl;
-    std::cout << "seed  : ";
-    std::printf("0x%08X\n", seed);
+    std::cout << "seed  : 0x" << seed << std::endl;
     std::cout << "mode  : " << describe_options(options) << std::endl;
     std::cout << std::endl;
 

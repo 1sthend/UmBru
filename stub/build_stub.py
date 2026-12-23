@@ -9,7 +9,8 @@ The blob is a position-independent concatenation of the carried sections:
   * .rdata / .data (read-only and initialised data, e.g. the wide registry
     strings of anti_vm);
   * .bss (zero-filled, e.g. anti_vm's API cache and firmware buffers); the
-    stub raises .stub0 to RWX while the modules run, so these are writable.
+    stub raises its own section to RWX while the modules run, so these are
+    writable.
 
 Every REL32 relocation is re-resolved against the final piece layout, both
 inside one object and across objects (e.g. anti_debug -> as_find_export in
@@ -27,6 +28,11 @@ Usage:
 """
 import struct
 import sys
+import os
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "tools"))
+import fingerprint
 
 TEXT = b".text$mn"
 DATA = (b".rdata", b".data")
@@ -49,8 +55,6 @@ ARCH = {
 
 
 
-ABS_MAGIC = 0x3152584E        
-ABS_MAGIC_DONE = 0x3252584E   
 ABS_HEADER = 12              
 
 
@@ -127,7 +131,7 @@ def classify(sec):
                    (name.decode("latin-1"), sec["size"], sec["nreloc"]))
 
 
-def build(objects):
+def build(objects, abs_magic=fingerprint.LEGACY["abs_magic"]):
     tables = [parse_obj(p) for p in objects]
     blobs = [open(p, "rb").read() for p in objects]
     machines = {t[2] for t in tables}
@@ -229,6 +233,7 @@ def build(objects):
             value = target + addend - (site + 4 + (typ - arch["base"]))
             struct.pack_into("<i", out, site, value)
 
+    shift = 0
     if abs_fixups:
         
         
@@ -237,7 +242,7 @@ def build(objects):
         
         shift = ABS_HEADER + 8 * len(abs_fixups)
         shift = (shift + 15) & ~15
-        table = bytearray(struct.pack("<III", ABS_MAGIC, len(abs_fixups), 0))
+        table = bytearray(struct.pack("<III", abs_magic, len(abs_fixups), 0))
         for site, target in abs_fixups:
             table += struct.pack("<II", site + shift, target + shift)
         table += b"\0" * (shift - len(table))
@@ -254,6 +259,22 @@ def build(objects):
             for name, aliases in META_SYMBOLS.items():
                 if sym["name"] in aliases:
                     sym_offsets[name] = place[key] + sym["value"] - entry_off0
+    # blob layout (offset after the absolute-fixup table is prepended) of
+    # the .bss and .text groups, so the packer can scope the NXIC regions
+    # to the immutable stub content (the .bss is runtime state).
+    for kind, tag in (("bss", "bss"), ("text", "text")):
+        spans = []
+        for p in ordered:
+            if p["kind"] != kind:
+                continue
+            s = tables[p["obj"]][0][p["sec"]]
+            start = place[(p["obj"], p["sec"])] + shift
+            spans.append((start, s["size"]))
+        if spans:
+            lo = min(start for start, _ in spans)
+            hi = max(start + size for start, size in spans)
+            sym_offsets[tag + "_off"] = lo
+            sym_offsets[tag + "_size"] = hi - lo
     return bytes(out), entry_off, sym_offsets
 
 
@@ -269,8 +290,9 @@ def main():
             print(__doc__, file=sys.stderr)
             return 1
         binp, meta, objects = argv[0], argv[1], argv[2:]
+    fp = fingerprint.load_next_to(binp)
     try:
-        blob, entry_off, sym_offsets = build(objects)
+        blob, entry_off, sym_offsets = build(objects, fp["abs_magic"])
     except (ObjError, OSError, IndexError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1

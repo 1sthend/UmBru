@@ -14,14 +14,18 @@ TOOLS = os.path.join(ROOT, "tools")
 
 STUB_SOURCES = ["stub.cpp", "region_check.cpp", "anti_debug.cpp", "anti_vm.cpp",
                 "anti_hook.cpp", "integrity.cpp", "pcs.cpp",
-                "decision_engine.cpp"]
+                "decision_engine.cpp", "lzma_decode.cpp",
+                "third-party/lzma/LzmaDecode.cc"]
 STUB_OBJECT_ORDER = ["pcs", "decision_engine", "integrity", "anti_vm",
-                     "anti_hook", "anti_debug", "region_check"]
+                     "anti_hook", "anti_debug", "region_check", "lzma_decode",
+                     "LzmaDecode"]
 
 CLI_FLAGS = ["/O2", "/DNDEBUG", "/EHsc", "/std:c++17", "/W4", "/nologo"]
 STUB_FLAGS = ["/O2", "/Oi-", "/DNDEBUG", "/GS-", "/guard:cf-", "/EHsc-",
               "/nologo"]
-DROPPER_FLAGS = ["/O2", "/DNDEBUG", "/EHsc", "/nologo"]
+DROPPER_FLAGS = ["/O2", "/DNDEBUG", "/GS-", "/EHsc-", "/nologo"]
+DROPPER_LINK = ["/link", "/ENTRY:dropper_entry", "/SUBSYSTEM:CONSOLE",
+                "kernel32.lib"]
 
 
 def log(message):
@@ -83,10 +87,12 @@ def vc_env(arch):
 def build_stub(arch, env):
     out = os.path.join(BUILD, "stub", arch)
     os.makedirs(out, exist_ok=True)
+    run([sys.executable, os.path.join(TOOLS, "fingerprint.py"), "gen", out,
+         "--seed", "0x%08X" % int.from_bytes(os.urandom(4), "little")], env)
     sources = list(STUB_SOURCES)
     if arch == "x86":
         sources.append("x86crt.cpp")
-    run(["cl", "/c"] + STUB_FLAGS + ["/Fo" + out + "\\"] + sources,
+    run(["cl", "/c"] + STUB_FLAGS + ["/I" + out, "/Fo" + out + "\\"] + sources,
         env, cwd=STUB)
     objects = list(STUB_OBJECT_ORDER)
     if arch == "x64":
@@ -136,7 +142,7 @@ def build_dropper(env, payload):
          payload, header], env, cwd=TOOLS)
     run(["cl"] + DROPPER_FLAGS + ["/I" + out, "/Fo" + out + "\\",
          "/Fe:" + os.path.join(BUILD, "dropper.exe"),
-         os.path.join(SRC, "dropper.cpp")], env, cwd=ROOT)
+         os.path.join(SRC, "dropper.cpp")] + DROPPER_LINK, env, cwd=ROOT)
 
 
 def main():

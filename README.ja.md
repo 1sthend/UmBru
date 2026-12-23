@@ -55,7 +55,7 @@ umbra.exe input.exe output.exe [options]
 | `--private-iat` | スロットごとのキーを持つプライベート IAT を構築 |
 | `--lzma` | デコイセクションのペイロードを LZMA 圧縮 |
 | `--decoys N` | デコイセクション数 (既定 8) |
-| `--seed HEX` | 32 ビットシード (既定はランダム) |
+| `--seed HEX` | マスターキー、16 進 1..64 桁 (既定はランダム) |
 | `--stub PATH` | スタブブロブ (既定 `build\stub\<arch>\stub.bin`) |
 | `--stub-entry HEX` / `--stub-tls-entry HEX` | スタブ / TLS エントリオフセット |
 | `--cfg-policy POLICY` | ガード CFG ポリシー: `remap`、`preserve`、`strict` |
@@ -102,7 +102,7 @@ python tools\pipeline.py hello.exe out.exe --import-protect --decoys 8 --dry-run
 
 ## ドロッパー
 
-`build\dropper.exe` は xorshift32 (シード `0x12345678`) キーストリームで XOR 暗号化した C 配列ペイロードを保持します (`tools\make_payload.py` が `payload.h` を生成し、`src\dropper.cpp` がデコード)。ペイロードを `%TEMP%` に書き込み、実行して待機し、終了コードを返します。
+`build\dropper.exe` はビルドごとに新しく生成される 256 ビット ChaCha20 キーとノンスで暗号化した C 配列ペイロードを保持します (`tools\make_payload.py` が `payload.h` を生成し、`src\dropper.cpp` が復号)。ペイロードを `%TEMP%` に書き込まずメモリにマップし、サスペンドした子プロセスのイメージとして実行して、その終了コードを返します。
 
 ## ベンチマーク
 

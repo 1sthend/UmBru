@@ -1,5 +1,6 @@
 #include "options.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,21 @@ bool take_value(int argc, char **argv, int &index, const char *name,
         return false;
     }
     value = argv[++index];
+    return true;
+}
+
+bool valid_hex_key(const std::string &text)
+{
+    size_t i = 0;
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        i = 2;
+    size_t digits = text.size() - i;
+    if (digits == 0 || digits > 64)
+        return false;
+    for (; i < text.size(); i++) {
+        if (!std::isxdigit(static_cast<unsigned char>(text[i])))
+            return false;
+    }
     return true;
 }
 
@@ -51,7 +67,7 @@ const char *kHelp =
     "  --private-iat           build a private IAT with per-slot keys\n"
     "  --lzma                  LZMA-compress decoy section payloads\n"
     "  --decoys N              number of decoy sections (default 8)\n"
-    "  --seed HEX              32-bit seed (default random)\n"
+    "  --seed HEX              master key, 1..64 hex digits (default random)\n"
     "  --stub PATH             stub blob (default build\\stub\\<arch>\\stub.bin)\n"
     "  --stub-entry HEX        entry offset inside the stub blob\n"
     "  --stub-tls-entry HEX    TLS entry offset inside the stub blob\n"
@@ -103,10 +119,11 @@ ParseResult parse_options(int argc, char **argv, Options &options,
             std::string value;
             if (!take_value(argc, argv, i, "--seed", value, error))
                 return ParseResult::Error;
-            if (!parse_unsigned(value, 16, options.seed)) {
-                error = "invalid --seed value: " + value;
+            if (!valid_hex_key(value)) {
+                error = "invalid --seed value (1..64 hex digits): " + value;
                 return ParseResult::Error;
             }
+            options.seed = value;
             options.have_seed = true;
         } else if (arg == "--stub") {
             if (!take_value(argc, argv, i, "--stub", options.stub, error))

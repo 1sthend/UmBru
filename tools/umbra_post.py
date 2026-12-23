@@ -13,17 +13,24 @@ import inflate_sections as pe_tools
 import integrity_tool
 import lzma_sections
 import slot_codec
+import umbra_crypto
+import fingerprint
 
-STUB_SECTION = b".stub0"
 SLOT_NXIC = 0x404
-SLOT_CONFIG = 0x40C
 SLOT_GUARD = 0x41C
 SLOT_GUARD_SIZE = 0x420
+SLOT_MARKER = 0x424
+SLOT_TABLE = 0x3FC
+SLOT_BLOCK_START = 0x3F8
+SLOT_BLOCK_END = 0x440
 ENTRY_BODY = 0x3F4
+NXIC_REC_DYNAMIC = 0x80000000
+NXIC_MAX_DYNAMIC = 8
+ABS_MAGIC = 0x3152584E
 SCN_RX = 0x60000020
 SCN_RW = 0x40000040
-MARKER = b".nx"
-RESERVED = (b".nxit", b".nxres", b".nxiat")
+LEGACY_MARKER = b".nx"
+LEGACY_RESERVED = (b".nxit", b".nxres", b".nxiat")
 
 
 def find_section(pe, name):
@@ -33,10 +40,22 @@ def find_section(pe, name):
     return None
 
 
+def find_stub(pe, stub_entry):
+    """The stub section is the one holding the entry point minus its offset."""
+    rva = pe["entry"] - stub_entry
+    if rva < 0:
+        return None
+    for section in pe["sections"]:
+        if section["va"] <= rva < section["va"] + max(section["vs"],
+                                                      section["rs"]):
+            return section
+    return None
+
+
 def stub_entry_offset(pe, stub_entry):
-    stub = find_section(pe, STUB_SECTION)
+    stub = find_stub(pe, stub_entry)
     if stub is None:
-        raise SystemExit("no %s section" % STUB_SECTION.decode())
+        raise SystemExit("no stub section at the entry point")
     return stub["rp"] + stub_entry
 
 
@@ -44,11 +63,19 @@ def set_slot(data, stub_entry, slot, value):
     slot_codec.set_slot(data, stub_entry, slot, value)
 
 
-def decoys(pe):
+def marker_of(data, pe, stub_entry):
+    entry = stub_entry_offset(pe, stub_entry)
+    word = slot_codec.get_slot(data, entry, SLOT_MARKER)
+    if word == 0:
+        return LEGACY_MARKER
+    return struct.pack("<I", word)[:3]
+
+
+def decoys(pe, marker):
     result = []
     for section in pe["sections"]:
         name = section["name"].rstrip(b"\0")
-        if not name.startswith(MARKER) or name in RESERVED:
+        if not name.startswith(marker) or name in LEGACY_RESERVED:
             continue
         if section["rp"] == 0 or section["vs"] < 8:
             continue
@@ -76,10 +103,10 @@ def add_section(data, name, payload, chars):
     return va
 
 
-def apply_lzma(data):
+def apply_lzma(data, marker):
     pe = pe_tools.parse(data)
     changed = 0
-    for section in decoys(pe):
+    for section in decoys(pe, marker):
         size = section["vs"] - 4
         if size <= 0 or size > 0x1000:
             continue
@@ -96,9 +123,9 @@ def apply_lzma(data):
     return changed
 
 
-def apply_guard(data, stub_entry):
+def apply_guard(data, stub_entry, marker):
     pe = pe_tools.parse(data)
-    target = next((section for section in decoys(pe)
+    target = next((section for section in decoys(pe, marker)
                    if section["vs"] >= 0x1000), None)
     if target is None:
         raise SystemExit("--guard: no decoy section large enough")
@@ -108,7 +135,7 @@ def apply_guard(data, stub_entry):
     return target
 
 
-def entry_body_bytes(data, pe, stub, stub_entry):
+def entry_body_bytes(data, pe, stub, stub_entry, fp):
     """Bytes of [stub_entry, stub_entry+ENTRY_BODY) as seen at runtime.
 
     patch_abs_relocs() in the stub rewrites x86 absolute fixups before the
@@ -117,7 +144,7 @@ def entry_body_bytes(data, pe, stub, stub_entry):
     """
     raw = stub["rp"] + stub_entry
     body = bytearray(data[raw:raw + ENTRY_BODY])
-    if struct.unpack_from("<I", data, stub["rp"])[0] != 0x3152584E:
+    if struct.unpack_from("<I", data, stub["rp"])[0] != fp["abs_magic"]:
         return bytes(body)
     count = struct.unpack_from("<I", data, stub["rp"] + 4)[0]
     if count > (stub["vs"] - 12) // 8:
@@ -132,34 +159,105 @@ def entry_body_bytes(data, pe, stub, stub_entry):
     return bytes(body)
 
 
-def apply_integrity(data, stub_entry, seed):
+def slot_words(data, stub, stub_entry):
+    """Decoded slot block of the .stub0 section (see slot_codec.py)."""
+    return slot_codec.decode(data, stub["rp"] + stub_entry)
+
+
+def slot_value(words, slot):
+    return words[(slot - SLOT_BLOCK_START) // 4]
+
+
+def complement(size, excluded):
+    """[0, size) minus the excluded intervals, merged and sorted."""
+    spans = []
+    pos = 0
+    for lo, hi in sorted(excluded):
+        lo, hi = max(lo, pos), min(hi, size)
+        if hi <= lo:
+            continue
+        if lo > pos:
+            spans.append((pos, lo))
+        pos = hi
+    if pos < size:
+        spans.append((pos, size))
+    return spans
+
+
+def stub_regions(data, pe, stub, stub_entry, bss, key):
+    """Static NXIC regions over .stub0.
+
+    Everything is covered except:
+      * .bss - runtime state (checkpoint pointers, guard pointer, ...);
+      * the slot block - hashed separately (its NXIC slot is written after
+        this table is built);
+      * pages touched by the absolute-fixup pass - their values are
+        rebased at load time and depend on ASLR.  On x86 page 0 also holds
+        the first-stage flag word (+8), so it is excluded as a whole.
+    """
+    rp, va, vs = stub["rp"], stub["va"], stub["vs"]
+    raw = bytes(data[rp:rp + vs])
+    if len(raw) < vs:
+        return []
+    excluded = []
+    if bss:
+        off, size = bss
+        if size and off + size <= vs:
+            excluded.append((off, off + size))
+    excluded.append((stub_entry + SLOT_BLOCK_START,
+                     min(stub_entry + SLOT_BLOCK_END, vs)))
+    if not pe["pe32p"]:
+        excluded.append((0, min(0x1000, vs)))
+    if vs >= 12 and struct.unpack_from("<I", raw, 0)[0] == ABS_MAGIC:
+        count = struct.unpack_from("<I", raw, 4)[0]
+        if count <= (vs - 12) // 8:
+            for i in range(count):
+                site = struct.unpack_from("<I", raw, 12 + 8 * i)[0]
+                page = site & ~0xFFF
+                excluded.append((page, min(page + 0x1000, vs)))
+    return [(va + lo, hi - lo, integrity_tool.hash_region(raw[lo:hi], key))
+            for lo, hi in complement(vs, excluded)]
+
+
+def apply_integrity(data, stub_entry, key, fp, names, bss=None):
     pe = pe_tools.parse(data)
-    stub = find_section(pe, STUB_SECTION)
+    stub = find_stub(pe, stub_entry)
     if stub is None:
-        raise SystemExit("no %s section" % STUB_SECTION.decode())
+        raise SystemExit("no stub section at the entry point")
     if stub_entry + ENTRY_BODY > stub["vs"]:
-        raise SystemExit("stub entry body is outside %s" %
-                         STUB_SECTION.decode())
+        raise SystemExit("stub entry body is outside the stub section")
     base_rva = stub["va"] + stub_entry
     raw = stub["rp"] + stub_entry
-    regions = [
-        (base_rva, ENTRY_BODY,
-         integrity_tool.hash_region(entry_body_bytes(data, pe, stub, stub_entry),
-                                    seed)),
-        (base_rva + SLOT_CONFIG, 4,
-         integrity_tool.hash_region(bytes(data[raw + SLOT_CONFIG:
-                                               raw + SLOT_CONFIG + 4]), seed)),
-        (base_rva + SLOT_GUARD, 8,
-         integrity_tool.hash_region(bytes(data[raw + SLOT_GUARD:
-                                               raw + SLOT_GUARD + 8]), seed)),
-    ]
-    table = integrity_tool.build_table(seed, regions)
-    rng = random.Random(seed ^ 0x4E584943)
-    name = (".k" + "".join(rng.choice("abcdefghijklmnopqrstuvwxyz0123456789")
-                          for _ in range(5)))[:8].encode()
+    words = slot_words(data, stub, stub_entry)
+    regions = stub_regions(data, pe, stub, stub_entry, bss, key)
+    if not regions:
+        # No stub layout metadata: keep the original entry-body scope.
+        regions = [(base_rva, ENTRY_BODY,
+                    integrity_tool.hash_region(
+                        entry_body_bytes(data, pe, stub, stub_entry, fp), key))]
+    # Slot block: everything except the NXIC slot itself (written after the
+    # table is built).  Covers OEP/table/TLS/region/guard/config words.
+    for lo, hi in ((SLOT_BLOCK_START, SLOT_NXIC),
+                   (SLOT_NXIC + 4, SLOT_BLOCK_END)):
+        regions.append((base_rva + lo, hi - lo,
+                        integrity_tool.hash_region(
+                            bytes(data[raw + lo:raw + hi]), key)))
+    guard_rva = slot_value(words, SLOT_GUARD)
+    if guard_rva:
+        off = pe_tools.rva_to_off(pe, guard_rva, 4)
+        if off is not None:
+            # the guard keys its page cipher from the first word and never
+            # rewrites it, so it can be pinned down at build time
+            regions.append((guard_rva, 4,
+                            integrity_tool.hash_region(bytes(data[off:off + 4]),
+                                                       key)))
+    table = integrity_tool.build_table(key, regions)
+    name = names.nxic
     table_rva = add_section(data, name, table, SCN_RW)
     pe = pe_tools.parse(data)
     set_slot(data, stub_entry_offset(pe, stub_entry), SLOT_NXIC, table_rva)
+    print("integrity: %d regions over stub, guard key and slot block"
+          % len(regions))
     return table_rva
 
 
@@ -191,10 +289,10 @@ def fake_payload(arch, index):
     return bytes(code) + strings + filler
 
 
-def apply_fake_sections(data, arch, count):
+def apply_fake_sections(data, arch, count, names):
     added = []
     for index in range(count):
-        name = (".fake%d" % index).encode()
+        name = names.fake(index)
         added.append(add_section(data, name, fake_payload(arch, index), SCN_RX))
     return added
 
@@ -210,28 +308,39 @@ def main(argv):
     ap.add_argument("--lzma", action="store_true")
     ap.add_argument("--integrity", action="store_true")
     ap.add_argument("--guard", action="store_true")
+    ap.add_argument("--stub-bss", default=None, metavar="OFF:SIZE",
+                    help=".bss span inside the stub blob (excluded from NXIC)")
     ap.add_argument("--fake-sections", type=int, default=0)
+    ap.add_argument("--fp", default=None, help="fingerprint fp.json")
     args = ap.parse_args(argv)
-    seed = int(args.seed, 0) if isinstance(args.seed, str) else args.seed
+    key = umbra_crypto.parse_key(args.seed)
+    seed = int.from_bytes(key, "little")
+    fp = fingerprint.load(args.fp)
+    bss = None
+    if args.stub_bss:
+        off, _, size = args.stub_bss.partition(":")
+        bss = (int(off, 0), int(size, 0))
 
     with open(args.input, "rb") as handle:
         data = bytearray(handle.read())
     pe = pe_tools.parse(data)
     arch = "x64" if pe["pe32p"] else "x86"
+    marker = marker_of(data, pe, args.stub_entry)
+    names = fingerprint.Names(seed, marker=marker)
 
     if args.lzma:
-        changed = apply_lzma(data)
+        changed = apply_lzma(data, marker)
         print("lzma: %d decoy sections re-encoded" % changed)
     if args.guard:
-        target = apply_guard(data, args.stub_entry)
+        target = apply_guard(data, args.stub_entry, marker)
         print("guard: %s RVA 0x%X size 0x%X" %
               (target["name"].rstrip(b"\0").decode(), target["va"],
                target["vs"]))
     if args.integrity:
-        table_rva = apply_integrity(data, args.stub_entry, seed)
-        print("integrity: NXIC RVA 0x%X over stub entry body" % table_rva)
+        table_rva = apply_integrity(data, args.stub_entry, key, fp, names, bss)
+        print("integrity: NXIC RVA 0x%X" % table_rva)
     if args.fake_sections:
-        added = apply_fake_sections(data, arch, args.fake_sections)
+        added = apply_fake_sections(data, arch, args.fake_sections, names)
         print("fake: %d sections at RVA %s" %
               (len(added), ", ".join("0x%X" % rva for rva in added)))
 

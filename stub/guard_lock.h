@@ -58,13 +58,23 @@ static __inline long gp_cas(volatile long *slot, long value, long compare)
 }
 
  
- 
+  
 static __inline void gp_enter(GUARD_PAGE *p)
 {
 	if (_InterlockedIncrement(&p->users) > 1)
 		p->shared = 1;
-	if (_InterlockedIncrement(&p->faults) > 1)
-		p->shared = 1;
+	_InterlockedIncrement(&p->faults);
+}
+
+/* W^X: a page is either writable or executable, never both.  Write faults
+ * decrypt to RW and are re-encrypted after the single step; execute faults
+ * decrypt to RX.  A page that was executed before is not promoted to RWX
+ * just because it is written afterwards. */
+#define GP_PROT_RW 0x04u
+#define GP_PROT_RX 0x20u
+static __inline unsigned long gp_want_prot(int exec)
+{
+	return exec ? GP_PROT_RX : GP_PROT_RW;
 }
 
 static __inline void gp_leave(GUARD_PAGE *p)
