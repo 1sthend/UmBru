@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -77,9 +78,9 @@ PAGE_READONLY = 0x02
 PAGE_EXECUTE_READWRITE = 0x40
 
 
-def wait_event():
+def wait_event(timeout_ms=30000):
     buf = DEBUG_BUF()
-    if not k32.WaitForDebugEvent(ctypes.byref(buf), 120000):
+    if not k32.WaitForDebugEvent(ctypes.byref(buf), timeout_ms):
         raise SystemExit("WaitForDebugEvent timed out")
     return bytes(buf)
 
@@ -89,9 +90,11 @@ def continue_event(event, status=DBG_CONTINUE):
     k32.ContinueDebugEvent(pid, tid, status)
 
 
-def drain_debug_events(pid):
+def drain_debug_events(pid, deadline=10000):
     buf = DEBUG_BUF()
-    while k32.WaitForDebugEvent(ctypes.byref(buf), 5000):
+    start = time.monotonic()
+    while (time.monotonic() - start) * 1000 < deadline and \
+            k32.WaitForDebugEvent(ctypes.byref(buf), 5000):
         event = bytes(buf)
         code, event_pid, _ = struct.unpack_from("<III", event, 0)
         continue_event(event)
@@ -232,8 +235,12 @@ def run_at_oep(path):
     base = 0
     patched = None
     result = None
+    deadline = time.monotonic() + 60
     try:
         while True:
+            if time.monotonic() > deadline:
+                raise SystemExit("debug loop timed out before the OEP in %s"
+                                 % path)
             event = wait_event()
             code, pid, tid = struct.unpack_from("<III", event, 0)
             if code == CREATE_PROCESS_DEBUG_EVENT:
@@ -254,7 +261,14 @@ def run_at_oep(path):
                                             guard_size, plaintexts)
                     continue_event(event)
                     break
-                continue_event(event)
+                elif exc_code == EXCEPTION_BREAKPOINT:
+                    # loader/system breakpoint: it belongs to the debugger
+                    continue_event(event)
+                else:
+                    # guard-page faults and everything else must reach the
+                    # target's own VEH/SEH, otherwise a faulting instruction
+                    # is retried forever and the event loop never ends
+                    continue_event(event, DBG_EXCEPTION_NOT_HANDLED)
             elif code == EXIT_PROCESS_DEBUG_EVENT:
                 exit_code = struct.unpack_from("<I", event, 16)[0]
                 raise SystemExit("%s exited before the OEP (0x%X)" %
